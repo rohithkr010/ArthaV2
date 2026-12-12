@@ -1,0 +1,112 @@
+import { h, clear, ymd } from './util.js';
+import { get, post, onSession } from './api.js';
+import { state, loadMeta, applyTheme } from './state.js';
+import { toast, spinner, fail, sheet } from './ui.js';
+import { renderSetup, renderLogin, renderLock } from './views/auth.js';
+import { init } from './local/app.js';
+import { dailyAutoBackup } from './backup.js';
+import { openTxnForm, openRefundForm, pickStatementToPay } from './forms.js';
+
+const NAV = [
+  { id: 'dashboard', label: 'Dashboard', icon: '🏠' }, { id: 'transactions', label: 'Transactions', icon: '🧾' }, { id: 'cards', label: 'Credit Cards', icon: '💳' },
+  { id: 'budgets', label: 'Budgets', icon: '🎯' }, { id: 'reports', label: 'Reports', icon: '📊' }, { id: 'todos', label: 'To-Do List', icon: '✅' },
+  { id: 'master', label: 'Master Settings', icon: '🗂️' }, { id: 'settings', label: 'App Settings', icon: '⚙️' },
+];
+const VIEWS = {
+  dashboard: () => import('./views/dashboard.js'), transactions: () => import('./views/transactions.js'), cards: () => import('./views/cards.js'), budgets: () => import('./views/budgets.js'),
+  reports: () => import('./views/reports.js'), todos: () => import('./views/todos.js'), master: () => import('./views/master.js'), settings: () => import('./views/settings.js'),
+};
+const root = document.getElementById('app');
+let status = null, shellMounted = false, lockTimer = null, lastTouch = Date.now(), lastPing = 0, hiddenAt = null, cleanup = null, renderToken = 0;
+
+// ---------- session orchestration ----------
+onSession({ locked: () => showLock(), auth: () => boot() });
+
+async function boot() {
+  shellMounted = false; cleanup?.(); cleanup = null;
+  try { status = await get('/auth/status'); } catch (e) { root.replaceChildren(h('div', { class: 'auth' }, h('div', { class: 'box' }, h('h1', null, 'Cannot reach Artha'), h('p', { class: 'muted' }, e.message), h('button', { class: 'btn primary', onclick: boot }, 'Retry')))); return; }
+  if (status.setupRequired) return renderSetup(root, boot);
+  if (status.state === 'none') return renderLogin(root, status, boot);
+  if (status.state === 'locked') return showLock();
+  try { await loadMeta(); } catch (e) { if (!e.handled) fail(e); return; }
+  mountShell(); startActivityWatch(); dailyAutoBackup().catch(() => {});
+}
+
+function showLock() {
+  stopActivityWatch();
+  get('/auth/status').then((s) => {
+    status = s;
+    if (s.state === 'none') return boot();
+    const cover = h('div', { class: 'lockcover' });
+    document.querySelectorAll('.lockcover,.overlay').forEach((n) => n.remove());
+    document.body.append(cover);
+    renderLock(cover, s, { onUnlocked: async () => { cover.remove(); await loadMeta().catch(() => {}); startActivityWatch(); dailyAutoBackup().catch(() => {}); if (shellMounted) route(); else boot(); }, onLogout: async () => { await post('/auth/logout'); cover.remove(); boot(); } });
+  }).catch(() => {});
+}
+export async function lockNow() { try { await post('/auth/lock'); } catch { } showLock(); }
+
+function startActivityWatch() {
+  stopActivityWatch(); lastTouch = Date.now();
+  const timeout = () => (state.meta?.settings?.lockTimeoutSeconds ?? 300) * 1000;
+  lockTimer = setInterval(async () => {
+    if (Date.now() - lastTouch > timeout()) return lockNow();
+    if (Date.now() - lastTouch < 25000 && Date.now() - lastPing > 20000 && !document.hidden) { lastPing = Date.now(); post('/auth/ping').catch(() => {}); }
+  }, 5000);
+}
+function stopActivityWatch() { clearInterval(lockTimer); lockTimer = null; }
+for (const ev of ['pointerdown', 'keydown', 'touchstart', 'scroll']) addEventListener(ev, () => { lastTouch = Date.now(); }, { passive: true, capture: true });
+document.addEventListener('visibilitychange', async () => {
+  if (document.hidden) { hiddenAt = Date.now(); return; }
+  if (!shellMounted) return;
+  const away = Date.now() - (hiddenAt || Date.now());
+  try { const s = await get('/auth/status'); if (s.state !== 'active' || away > (state.meta?.settings?.lockTimeoutSeconds ?? 300) * 1000) return lockNow(); lastTouch = Date.now(); } catch { }
+});
+
+// ---------- shell ----------
+function mountShell() {
+  shellMounted = true;
+  const side = h('nav', { class: 'side', 'aria-label': 'Main' }, h('div', { class: 'brand' }, h('span', { class: 'logo', style: { width: '36px', height: '36px', fontSize: '20px', borderRadius: '11px', background: 'linear-gradient(135deg,#4f46e5,#7c3aed)', color: '#fff', display: 'grid', placeItems: 'center' } }, '₹'), 'Artha'),
+    ...NAV.map((n) => h('a', { href: '#/' + n.id, dataset: { nav: n.id } }, h('span', null, n.icon), n.label)),
+    h('div', { class: 'foot stack sm' }, h('div', { class: 'small muted', style: { padding: '0 12px' } }, state.user?.displayName), h('button', { class: 'btn', onclick: lockNow }, '🔒 Lock now')));
+  const bottom = h('nav', { class: 'bottomnav', 'aria-label': 'Primary' },
+    ...['dashboard', 'transactions', 'cards', 'budgets'].map((id) => { const n = NAV.find((x) => x.id === id); return h('a', { href: '#/' + id, dataset: { nav: id } }, h('span', { class: 'ico' }, n.icon), n.label.replace('Credit ', '')); }),
+    h('button', { onclick: openMore, dataset: { nav: 'more' } }, h('span', { class: 'ico' }, '☰'), 'More'));
+  const main = h('main', { class: 'main', id: 'view', tabindex: -1 });
+  const top = h('header', { class: 'topbar' }, h('div', { class: 'title', id: 'ttl' }, 'Artha'), status?.demo ? h('a', { class: 'chip due', href: location.pathname, title: 'Leave the demo', style: { textDecoration: 'none' } }, 'DEMO DATA · exit') : null,
+    h('button', { class: 'btn ghost sm', 'aria-label': 'Lock app', onclick: lockNow }, '🔒'));
+  const fab = h('button', { class: 'fab', 'aria-label': 'Add income or expense', onclick: () => openTxnForm({ onSaved: () => route() }) }, '+');
+  root.replaceChildren(h('div', { class: 'shell' }, side, h('div', null, top, main)), bottom, fab);
+  addEventListener('hashchange', route); route();
+}
+
+function openMore() {
+  sheet('More', (close) => h('div', { class: 'list' }, NAV.filter((n) => ['reports', 'todos', 'master', 'settings'].includes(n.id)).map((n) =>
+    h('a', { class: 'item', href: '#/' + n.id, style: { textDecoration: 'none', color: 'inherit' }, onclick: close }, h('span', { class: 'avatar' }, n.icon), h('span', { class: 'grow t' }, n.label)))));
+}
+
+async function route() {
+  if (!shellMounted) return;
+  const id = (location.hash.replace(/^#\/?/, '').split(/[/?]/)[0]) || 'dashboard';
+  const def = NAV.find((n) => n.id === id) || NAV[0];
+  if (def.id !== id) location.hash = '#/dashboard';
+  document.getElementById('ttl').textContent = def.label;
+  document.title = `${def.label} · Artha`;
+  document.querySelectorAll('[data-nav]').forEach((a) => a.classList.toggle('on', a.dataset.nav === def.id || (a.dataset.nav === 'more' && ['reports', 'todos', 'master', 'settings'].includes(def.id))));
+  document.querySelector('.fab').classList.toggle('hidden', ['master', 'settings', 'todos'].includes(def.id));
+  const view = document.getElementById('view'); const token = ++renderToken;
+  cleanup?.(); cleanup = null; view.replaceChildren(spinner());
+  try {
+    const mod = await VIEWS[def.id]();
+    if (token !== renderToken) return;
+    const host = h('div', { class: 'stack lg' }); view.replaceChildren(host);
+    cleanup = (await mod.render(host, { reload: route, navigate: (p) => { location.hash = p; } })) || null;
+  } catch (e) { if (token === renderToken && !e.handled) view.replaceChildren(h('div', { class: 'empty' }, h('span', { class: 'ico' }, '⚠️'), h('div', null, e.message), h('button', { class: 'btn', style: { marginTop: '10px' }, onclick: route }, 'Try again'))); }
+}
+
+// ---------- PWA ----------
+if ('serviceWorker' in navigator && location.protocol !== 'file:') addEventListener('load', () => navigator.serviceWorker.register('./sw.js').catch(() => {}));
+let deferredInstall = null;
+addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); deferredInstall = e; window.arthaInstall = async () => { deferredInstall.prompt(); await deferredInstall.userChoice; deferredInstall = null; window.arthaInstall = null; }; dispatchEvent(new Event('artha-install')); });
+matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', () => state.meta && applyTheme(state.meta.settings.theme));
+
+init({ demo: new URLSearchParams(location.search).has('demo') }).then(boot).catch((e) => root.replaceChildren(h('div', { class: 'auth' }, h('div', { class: 'box' }, h('h1', null, 'Cannot start Artha'), h('p', { class: 'muted' }, e.message || String(e)), h('button', { class: 'btn primary', onclick: () => location.reload() }, 'Retry')))));

@@ -1,0 +1,111 @@
+import { h, fmt0, toPaise, rupeesStr } from '../util.js';
+import { post, put } from '../api.js';
+import { state, loadMeta, PM_TYPES } from '../state.js';
+import { sheet, field, options, chip, empty, toast, fail, segmented } from '../ui.js';
+import { PALETTE } from '../charts.js';
+
+const ICONS = ['🍔', '🚌', '🛍️', '🎬', '💡', '🥦', '💊', '🏦', '📦', '🏠', '🎓', '✈️', '🐶', '🎁', '💼', '📱', '⚽', '🧴', '🔧', '☕'];
+let tab = 'categories';
+const expanded = new Set();
+
+export async function render(root) {
+  const wanted = new URLSearchParams(location.hash.split('?')[1] || '').get('tab');   // e.g. #/master?tab=cards
+  if (['categories', 'methods', 'cards'].includes(wanted)) tab = wanted;
+  const body = h('div', { class: 'stack' });
+  const redraw = async () => { await loadMeta(); drawTab(); };
+  const drawTab = () => body.replaceChildren(tab === 'categories' ? categoriesTab(redraw) : tab === 'methods' ? methodsTab(redraw) : cardsTab(redraw));
+  root.append(h('h1', null, 'Master Settings'), segmented([{ value: 'categories', label: 'Categories' }, { value: 'methods', label: 'Payment methods' }, { value: 'cards', label: 'Credit cards' }], tab, (t) => { tab = t; drawTab(); }),
+    h('div', { class: 'small muted' }, 'Deactivating a record hides it from new entries but keeps every historical transaction intact.'), body);
+  drawTab();
+}
+
+const dot = (c) => h('span', { style: { display: 'inline-block', width: '12px', height: '12px', borderRadius: '4px', background: c || '#94a3b8' } });
+const toggleBtn = (rec, url, redraw) => h('button', { class: 'btn sm ' + (rec.active ? '' : 'primary'), onclick: async () => { try { await put(url, { active: !rec.active }); toast(rec.active ? 'Deactivated' : 'Activated'); redraw(); } catch (e) { fail(e); } } }, rec.active ? 'Deactivate' : 'Activate');
+
+const dueSwitch = (on, set, text) => h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: !!on, onchange: (e) => set(e.target.checked) }), h('span', null, h('b', null, 'Track a due date'), h('span', { class: 'small muted', style: { display: 'block' } }, text)));
+
+// ------------------------------------------------------------------ categories
+function categoriesTab(redraw) {
+  const m = state.meta;
+  return h('div', { class: 'stack' }, h('div', { class: 'row between' }, h('h2', null, 'Categories & sub-categories'), h('button', { class: 'btn primary sm', onclick: () => catForm(null, redraw) }, '+ Category')),
+    ...m.categories.map((c) => {
+      const subs = m.subCategories.filter((s) => s.categoryId === c.id), open = expanded.has(c.id);
+      return h('div', { class: 'card', style: { opacity: c.active ? 1 : .65 } },
+        h('div', { class: 'row' }, h('span', { class: 'avatar', style: { background: (c.color || '#64748b') + '26' } }, c.icon || '📁'), h('div', { class: 'grow' }, h('b', null, c.name), h('div', { class: 'small muted' }, `${subs.length} sub-categories${c.active ? '' : ' · inactive'}`, c.trackDue ? h('span', { class: 'chip due', style: { marginLeft: '6px' } }, 'due date') : null)),
+          h('button', { class: 'btn sm ghost', 'aria-label': 'Edit category', onclick: () => catForm(c, redraw) }, '✎'), h('button', { class: 'btn sm', onclick: () => { open ? expanded.delete(c.id) : expanded.add(c.id); redraw(); } }, open ? '▲' : '▼')),
+        open ? h('div', { class: 'stack sm', style: { marginTop: '10px' } },
+          ...subs.map((s) => h('div', { class: 'row', style: { padding: '6px 4px', borderTop: '1px solid var(--border)', opacity: s.active ? 1 : .6 } }, h('span', { class: 'grow' }, `${s.icon || ''} ${s.name}`.trim(), s.active ? '' : ' (inactive)', s.trackDue ? h('span', { class: 'chip due', style: { marginLeft: '6px' } }, 'due date') : null),
+            h('button', { class: 'btn sm ghost', onclick: () => subForm(c, s, redraw) }, '✎'), toggleBtn(s, '/subcategories/' + s.id, redraw))),
+          h('div', { class: 'row' }, h('button', { class: 'btn sm', onclick: () => subForm(c, null, redraw) }, '+ Sub-category'), h('span', { class: 'grow' }), toggleBtn(c, '/categories/' + c.id, redraw))) : null);
+    }));
+}
+
+function catForm(c, done) {
+  sheet(c ? 'Edit category' : 'New category', (close) => {
+    const name = h('input', { type: 'text', maxlength: 60, value: c?.name || '' }), icon = h('input', { type: 'text', maxlength: 8, value: c?.icon || '📁' }), color = h('input', { type: 'color', value: c?.color || PALETTE[state.meta.categories.length % PALETTE.length], style: { height: '44px', padding: '2px' } });
+    const msg = h('div', { class: 'alert err hidden' }); let track = !!c?.trackDue;
+    return h('div', { class: 'stack' }, field('Name', name), field('Icon', icon), h('div', { class: 'row wrap' }, ICONS.map((i) => h('button', { class: 'btn sm', type: 'button', onclick: () => { icon.value = i; } }, i))), field('Colour', color), dueSwitch(c?.trackDue, (v) => { track = v; }, 'Ask for a next due date when adding expenses in this category (for EMIs, insurance, investments, bills…)'), msg,
+      h('button', { class: 'btn primary block', onclick: async (e) => { e.currentTarget.disabled = true; try { const body = { name: name.value, icon: icon.value, color: color.value, trackDue: track }; c ? await put('/categories/' + c.id, body) : await post('/categories', body); toast('Category saved', 'ok'); close(); done(); } catch (er) { if (!er.handled) { msg.textContent = er.message; msg.classList.remove('hidden'); } e.currentTarget.disabled = false; } } }, 'Save'));
+  });
+}
+function subForm(cat, s, done) {
+  sheet(s ? 'Edit sub-category' : `New sub-category in ${cat.name}`, (close) => {
+    const name = h('input', { type: 'text', maxlength: 60, value: s?.name || '' }), icon = h('input', { type: 'text', maxlength: 8, value: s?.icon || '' }); const msg = h('div', { class: 'alert err hidden' }); let track = !!s?.trackDue;
+    return h('div', { class: 'stack' }, field('Name', name), field('Icon (optional)', icon), dueSwitch(s?.trackDue, (v) => { track = v; }, cat.trackDue ? 'The category already asks for a due date, so this applies to every sub-category in it.' : 'Ask for a next due date when adding expenses in this sub-category (e.g. EMI, Insurance, Electricity)'), msg,
+      h('button', { class: 'btn primary block', onclick: async (e) => { e.currentTarget.disabled = true; try { s ? await put('/subcategories/' + s.id, { name: name.value, icon: icon.value, trackDue: track }) : await post('/subcategories', { categoryId: cat.id, name: name.value, icon: icon.value, trackDue: track }); toast('Sub-category saved', 'ok'); close(); done(); } catch (er) { if (!er.handled) { msg.textContent = er.message; msg.classList.remove('hidden'); } e.currentTarget.disabled = false; } } }, 'Save'));
+  });
+}
+
+// ------------------------------------------------------------------ payment methods
+function methodsTab(redraw) {
+  const list = state.meta.paymentMethods;
+  return h('div', { class: 'stack' }, h('div', { class: 'row between' }, h('h2', null, 'Payment methods'), h('button', { class: 'btn primary sm', onclick: () => methodForm(null, redraw) }, '+ Payment method')),
+    h('div', { class: 'card' }, list.length ? h('div', { class: 'list' }, list.map((p) => h('div', { class: 'item', style: { cursor: 'default', opacity: p.active ? 1 : .6 } },
+      h('span', { class: 'avatar' }, { cash: '💵', upi: '📲', bank: '🏦', debit_card: '💳', credit_card: '💳', other: '🧾' }[p.type]), h('div', { class: 'grow' }, h('div', { class: 't' }, p.name), h('div', { class: 's' }, PM_TYPES[p.type] + (p.type === 'credit_card' ? ' · managed under Credit cards' : '') + (p.active ? '' : ' · inactive'))),
+      p.type === 'credit_card' ? null : h('button', { class: 'btn sm ghost', onclick: () => methodForm(p, redraw) }, '✎'), p.type === 'credit_card' ? null : toggleBtn(p, '/payment-methods/' + p.id, redraw)))) : empty('💳', 'No payment methods')));
+}
+function methodForm(p, done) {
+  sheet(p ? 'Edit payment method' : 'New payment method', (close) => {
+    const name = h('input', { type: 'text', maxlength: 60, value: p?.name || '', placeholder: 'e.g. Google Pay, Personal Bank Account' }), type = h('select', { disabled: !!p });
+    options(type, Object.entries(PM_TYPES).map(([value, label]) => ({ value, label })), { value: p?.type || 'upi' });
+    const msg = h('div', { class: 'alert err hidden' });
+    return h('div', { class: 'stack' }, field('Name', name), field('Type', type, { hint: 'Choose Credit Card to set up a card with its statement and due days (it becomes a payment method automatically).' }), msg,
+      h('button', { class: 'btn primary block', onclick: async (e) => { if (!p && type.value === 'credit_card') { close(); cardForm(null, done); return; } e.currentTarget.disabled = true; try { p ? await put('/payment-methods/' + p.id, { name: name.value }) : await post('/payment-methods', { name: name.value, type: type.value }); toast('Saved', 'ok'); close(); done(); } catch (er) { if (!er.handled) { msg.textContent = er.message; msg.classList.remove('hidden'); } e.currentTarget.disabled = false; } } }, 'Save'));
+  });
+}
+
+// ------------------------------------------------------------------ credit cards
+function cardsTab(redraw) {
+  const cards = state.meta.cards;
+  return h('div', { class: 'stack' }, h('div', { class: 'row between' }, h('h2', null, 'Credit cards'), h('button', { class: 'btn primary sm', onclick: () => cardForm(null, redraw) }, '+ Credit card')),
+    cards.length ? cards.map((c) => h('div', { class: 'card stack sm', style: { opacity: c.active ? 1 : .65 } },
+      h('div', { class: 'row' }, h('span', { class: 'avatar' }, '💳'), h('div', { class: 'grow' }, h('b', null, c.name), h('div', { class: 'small muted' }, `${c.bank}${c.last4 ? ' ••' + c.last4 : ''}${c.active ? '' : ' · inactive'}`)), h('button', { class: 'btn sm ghost', onclick: () => cardForm(c, redraw) }, '✎'), toggleBtn(c, '/cards/' + c.id, redraw)),
+      h('div', { class: 'row wrap small' }, chip(`Statement day ${c.statementDay}`), chip(`Due day ${c.dueDay}`), chip(c.dueMonthOffset ? 'Due next month' : 'Due same month'), c.limitPaise ? chip('Limit ' + fmt0(c.limitPaise)) : null))) : empty('💳', 'No credit cards yet', 'Add your first card to start tracking billing cycles.'));
+}
+export function cardForm(c, done) {
+  sheet(c ? 'Edit credit card' : 'New credit card', (close) => {
+    const name = h('input', { type: 'text', maxlength: 60, value: c?.name || '', placeholder: 'e.g. HDFC Millennia Credit Card' }), bank = h('input', { type: 'text', maxlength: 60, value: c?.bank || '', placeholder: 'e.g. HDFC Bank' });
+    const l4 = h('input', { type: 'text', inputmode: 'numeric', maxlength: 4, value: c?.last4 || '', placeholder: 'Optional', autocomplete: 'off' });
+    const sd = h('input', { type: 'number', min: 1, max: 31, value: c?.statementDay ?? '', placeholder: '1–31' }), dd = h('input', { type: 'number', min: 1, max: 31, value: c?.dueDay ?? '', placeholder: '1–31' });
+    const off = h('select'); options(off, [{ value: 0, label: 'Same month as the statement' }, { value: 1, label: 'Following month' }], { value: c?.dueMonthOffset ?? 1 });
+    const lim = h('input', { type: 'text', inputmode: 'decimal', value: c?.limitPaise ? rupeesStr(c.limitPaise) : '', placeholder: 'Optional (₹)' });
+    const rebuild = h('input', { type: 'checkbox' }); const ex = h('div', { class: 'alert' }), msg = h('div', { class: 'alert err hidden' });
+    const MN = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const preview = () => {
+      const s = +sd.value, d = +dd.value, o = +off.value; if (!(s >= 1 && s <= 31 && d >= 1 && d <= 31)) { ex.textContent = 'Enter the statement day and due day to see an example.'; return; }
+      const y = 2026, mo = 11, cl = (yy, mm, dd2) => Math.min(dd2, new Date(yy, mm + 1, 0).getDate());
+      const stmt = cl(y, mo, s), dueM = mo + o, dueY = y + Math.floor(dueM / 12), dm = dueM % 12, due = cl(dueY, dm, d);
+      ex.textContent = (o === 0 && d <= s) ? 'For same-month payment the due day must be after the statement day.' : `Example: the cycle ending ${stmt} ${MN[mo]} ${y} is payable on ${due} ${MN[dm]} ${dueY}. (Days that don’t exist in a month use its last day.)`;
+    };
+    [sd, dd, off].forEach((e) => e.addEventListener('input', preview)); preview();
+    return h('div', { class: 'stack' }, field('Card name', name), field('Bank name', bank), field('Last four digits', l4, { hint: 'Optional. Never enter the full card number, CVV or any banking credentials.' }),
+      h('div', { class: 'form-grid' }, field('Statement generation day', sd), field('Payment due day', dd)), field('Payment due month', off), ex, field('Credit limit (₹)', lim),
+      c ? h('label', { class: 'check' }, rebuild, 'Also apply these billing settings to existing unpaid statements (paid or manually corrected statements are always kept)') : null,
+      c ? h('div', { class: 'small muted' }, 'Already generated statements keep their dates. New settings apply to cycles after them.') : null, msg,
+      h('button', { class: 'btn primary block', onclick: async (e) => {
+        const lp = lim.value.trim() ? toPaise(lim.value) : null; if (lim.value.trim() && lp == null) { msg.textContent = 'Enter a valid credit limit.'; msg.classList.remove('hidden'); return; }
+        e.currentTarget.disabled = true;
+        const body = { name: name.value, bank: bank.value, last4: l4.value, statementDay: +sd.value, dueDay: +dd.value, dueMonthOffset: +off.value, limitPaise: lp, rebuildUnpaid: rebuild.checked };
+        try { c ? await put('/cards/' + c.id, body) : await post('/cards', body); toast('Credit card saved', 'ok'); close(); done(); } catch (er) { if (!er.handled) { msg.textContent = er.message; msg.classList.remove('hidden'); } e.currentTarget.disabled = false; } } }, 'Save card'));
+  });
+}

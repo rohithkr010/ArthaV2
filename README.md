@@ -1,2 +1,68 @@
-# ArthaV2
-Personal Finance Tracker App
+# Artha — personal finance, expenses & budgets (installable PWA, no server)
+
+Artha tracks income, expenses, refunds, budgets and **credit card billing cycles** in INR (₹), and works as a normal website *and* as an app you install on your phone or computer. Everything runs in the browser: **no server, no account, no cost, no network calls**. Your data stays in the device's IndexedDB. It is plain HTML/CSS/JavaScript (ES modules) — no build step, no dependencies.
+
+> Non-technical setup guide: **[INSTALL-ON-PHONE.md](INSTALL-ON-PHONE.md)**.
+
+## Run it
+
+Any static web server works (the app must be served over `http://localhost` or `https://` so IndexedDB, the service worker and WebAuthn are available):
+
+```powershell
+# Windows, no Node/Python needed:
+powershell -File serve.ps1 -Port 5090      # run inside this folder
+# or:  npx serve .   /   python -m http.server 5090
+```
+Open `http://localhost:5090/` (real data) or `http://localhost:5090/?demo` (demo data, PIN `246810`).
+Run the automated tests by opening **`/tests/index.html`**; the summary line shows e.g. `47 / 47 passed`.
+
+## Features
+Dashboard with 12 summary cards, month/year picker, charts and a balance breakdown · income, expense, refund and transfer entry · category / sub-category / payment-method / credit-card masters (activate/deactivate, icons, colours; nothing hard-coded) · credit card billing-cycle engine with statements, due dates, manual corrections, statuses and full-statement payments · budgets (overall, category, sub-category) · reports with drill-down and filters · **Excel (.xlsx)** summary / detailed / complete exports · **PDF** report via the browser's *Save as PDF* · daily to-do list · PIN lock with biometric unlock, auto-lock, recovery code · light/dark theme · installable, works offline · backup & restore (also available on the sign-in screen) · **dashboard reminders** for card bills, EMIs / insurance / bills with a due date (set per category or sub-category in Master Settings) and timed to-do tasks · dates shown as dd/MMM/yyyy (e.g. 22/Jul/2026).
+
+## Architecture
+```
+index.html, css/, icons/, manifest.webmanifest, sw.js        PWA shell (service worker caches every file; works offline)
+js/core/      pure, dependency-free engine: dates, money (integer paise), billing cycles, ledger/balances, reports
+js/local/     the on-device "server": store.js (IndexedDB, atomic mutations), finance.js (validated write operations),
+              auth.js (PIN, lockout, WebAuthn), app.js (router with the same endpoints the UI calls), demo.js
+js/export/    xlsxwriter.js (OOXML+ZIP writer), xlsx.js (workbooks), pdf.js (print-ready report)
+js/views/, forms.js, ui.js, charts.js     the screens
+tests/        in-browser test runner
+```
+All numbers on every screen, in the PDF and in Excel come from `js/core/reports.js`, so they reconcile. Aggregates are never stored — they are recomputed from the transactions — so editing or deleting history automatically corrects all later months.
+
+## Data model (IndexedDB database `artha`, object store `kv`; one record per collection)
+`categories`, `subCategories`, `paymentMethods`, `cards`, `txns` (income / expense / refund / transfer; refunds link to their expense), `statementRows` (frozen billing cycles with manual overrides), `payments` (card payments), `budgets` (scope overall / category / subcategory), `todos`, `opening` (opening balance), `settings`, `auth` (PIN hash, recovery hash, biometric credentials). Money is **integer paise**; floating point is never used for balances. Dates are `yyyy-MM-dd` strings.
+Every save is **atomic**: the change is validated and applied to an in-memory copy, then all changed collections are written in one IndexedDB transaction; on any error the previous state is restored. Duplicate submissions are blocked with client request ids.
+
+## Financial rules
+* **Actual Cash** = opening + income + direct-expense refunds − direct expenses − card payments (by payment date).
+* **Current Available** = Actual Cash − unpaid card dues due this month − overdue dues.
+* **Estimated Future** = Current Available − unpaid dues due next month (confirmed statements and known unbilled purchases). No assumed income or spending.
+* A card purchase is *spending* on its transaction date; it affects cash only when the bill is *paid*. A bill payment is never an expense, so nothing is deducted twice. Refunds and transfers are not income. Closing cash carries into the next month; unpaid dues stay until settled.
+* Refunds link to an expense, may be partial, can't exceed the original. Direct refund → cash. Card refund → credit to the cycle containing the refund date; if that statement is already paid, the credit carries to the next cycle and past payments are never rewritten.
+* Billing cycle: from the day after the previous statement date through the statement date (inclusive); due date = due day in the same (offset 0) or following (offset 1) month; days that don't exist (29–31 Feb, etc.) use the last valid day. Obligations are grouped by **due month**. Billed cycles are frozen when a card's configuration changes. The spec's Examples 1–3 and the ₹48,000 / ₹40,000 / ₹26,000 balance example are automated tests.
+
+## Security — read this
+There is no server, so protection is **app-level and device-level**, not server-side:
+* The PIN is never stored: only a salted PBKDF2-SHA256 hash (210,000 iterations). Weak PINs are rejected; 5 wrong attempts trigger an increasing lockout; the app locks after inactivity, when you switch away for too long, or manually; the one-time recovery code is hashed too and rotates when used.
+* Biometric unlock uses real WebAuthn (platform authenticator) and verifies the signature locally against the stored public key.
+* **Restoring a backup on a device that already holds an account requires the recovery code (not the PIN) when the app is locked or signed out**, so someone holding the phone cannot overwrite your data. Wrong attempts count towards the normal PIN lockout. (On a new, empty device nothing is asked.) When you create your account, you can save the recovery code as a file in a place you choose (Save-as dialog, share sheet or download).
+* **The lock keeps people out of the app; it does not encrypt the stored data.** Someone with full access to your unlocked device, its browser profile or a backup file could read the data. Use your phone's own screen lock/encryption, and keep backup files private.
+* No card numbers, CVVs or bank credentials are stored (only an optional last four digits). The app makes no network requests, loads no third-party code and sets a strict Content-Security-Policy. User text is never inserted as HTML, and spreadsheet cells that start with `= + - @` are written as quoted text so they cannot run as formulas.
+
+## Exports
+**Excel:** `Financial Summary`, `Category Summary`, `Sub-category Summary` (category subtotals, grand total adds subtotals only), `Transaction Details` (one traceable row per transaction), `Refund Details`, `Credit Card Payments`, `Credit Card Dues` (current vs next month, confirmed vs estimated), `Income Details`, `Payment Method Summary`, `Budget Summary`, `Cash Flow`, plus one sheet per category generated from the master. Native numbers/dates, currency formats, frozen headers, auto-filters, formulas with cached values, conditional formatting for exceeded budgets and overdue payments. **PDF:** a print-ready report opened in the browser's print dialog — choose *Save as PDF* (the browser, not the app, produces the file).
+
+## Deployment
+Upload this folder's contents to any static host. GitHub Pages: see INSTALL-ON-PHONE.md. Paths are relative, so it works under `https://user.github.io/repo/`. Bump `VERSION` in `sw.js` when you change files so installed copies refresh.
+
+## Assumptions and limitations
+* Data is per device and per browser profile; use backup/restore to move or protect it. Browsers can evict storage under extreme pressure; the app asks for persistent storage, and backups remain the real safeguard.
+* Single user, INR, Asia/Kolkata, calendar months.
+* **Backup folder / daily backup:** on desktop Chrome/Edge you pick a folder once (Artha creates ''Artha Backups'' inside it) and Artha overwrites `artha-backup-latest.json` there on your first sign-in each day. Browsers do not allow silent writes to arbitrary folders on phones or other browsers, so there the dashboard asks once a day and saves a dated file through the share sheet (Files / Drive) or the Downloads folder. The folder permission may need one tap after the browser restarts.
+* Reminders are in-app (shown on the dashboard when you open Artha). A web app cannot reliably alert you while it is closed, so there are no background push notifications.
+* Bill reminders: the most recent expense in a category/sub-category that has *Track a due date* switched on carries an optional *Next due date*; when it is overdue or within the ''due soon'' window (App Settings) it appears on the dashboard until you record the next payment.
+* PDF is produced through the browser's print dialog rather than generated as a file by the app.
+* Real fingerprint/face unlock needs HTTPS (or localhost) and a device authenticator; it could not be exercised in the automated tests. The Excel files are validated as well-formed OOXML by the tests but could not be opened in Microsoft Excel here.
+* The service worker could not be registered in the embedded test browser used during development, so offline behaviour and install prompts were not exercised there; the worker's code and file list were validated.

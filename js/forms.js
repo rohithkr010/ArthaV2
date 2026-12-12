@@ -1,0 +1,212 @@
+// Shared entry forms: expense / income / transfer / refund / card payment / transaction detail.
+import { h, fmt, toPaise, rupeesStr, ymd, fdate, uuid, cap, debounce, dateInput, addMonths, monthStart } from './util.js';
+import { get, post, put, del, qs } from './api.js';
+import { sheet, field, options, busy, toast, fail, confirmDialog, segmented, chip, empty, spinner } from './ui.js';
+import { state, cats, subsOf, pms, loadMeta } from './state.js';
+import { cardForm } from './views/master.js';
+
+const today = () => state.today;
+const amountInput = (v) => h('input', { type: 'text', inputmode: 'decimal', class: 'amount-input num', placeholder: '0.00', autocomplete: 'off', value: v ?? '' });
+
+/** Opens the add/edit form for expense, income or transfer. */
+export function openTxnForm({ type = 'expense', txn = null, onSaved, defaults = {} } = {}) {
+  const editing = !!txn;
+  const transferOnly = !editing && type === 'transfer';   // Transfer has its own button; Income / Expense share one form
+  sheet(editing ? `Edit ${txn.type}` : transferOnly ? 'Transfer between my accounts' : 'Add income / expense', (close) => {
+    let ridv = uuid();
+    let cur = txn?.type || type;
+    const host = h('div', { class: 'stack' });
+    const typeSel = editing || transferOnly ? null : segmented([{ value: 'expense', label: '− Expense' }, { value: 'income', label: '+ Income' }], cur, (v) => { keep = snapshot(); cur = v; draw(); });
+    let keep = {};
+    const refs = {};
+    const snapshot = () => ({ amount: refs.amount?.value, date: refs.date?.value, desc: refs.desc?.value, notes: refs.notes?.value, due: refs.due?.value });
+    const isTracked = (catId, subId) => { const c = state.meta.categories.find((x) => x.id === +catId), s = state.meta.subCategories.find((x) => x.id === +subId); return !!(c?.trackDue || s?.trackDue); };
+
+    function draw() {
+      host.replaceChildren();
+      const amount = refs.amount = amountInput(keep.amount ?? (txn ? rupeesStr(txn.amountPaise) : defaults.amount ?? ''));
+      const date = refs.date = dateInput({ value: keep.date ?? txn?.date ?? defaults.date ?? today(), max: '2100-12-31' });
+      const desc = refs.desc = h('input', { type: 'text', maxlength: 200, value: keep.desc ?? txn?.description ?? defaults.description ?? '', placeholder: 'e.g. Lunch with team' });
+      const notes = refs.notes = h('textarea', { maxlength: 1000, placeholder: 'Optional notes' }, keep.notes ?? txn?.notes ?? '');
+      const fAmount = field('Amount (₹)', amount);
+      const fDate = field('Date', date);
+      const grid = h('div', { class: 'form-grid' });
+      host.append(fAmount);
+      let extra = [];
+      if (cur === 'expense') {
+        const cat = refs.cat = h('select'), sub = refs.sub = h('select'), pm = refs.pm = h('select');
+        options(cat, cats(true, txn?.categoryId).map((c) => ({ value: c.id, label: `${c.icon || ''} ${c.name}`.trim() })), { placeholder: 'Select category', value: txn?.categoryId ?? defaults.categoryId });
+        const fillSubs = (keepSub) => options(sub, subsOf(cat.value || 0, true, keepSub).map((s) => ({ value: s.id, label: s.name })), { placeholder: cat.value ? 'No sub-category' : 'Select a category first', value: keepSub });
+        const due = refs.due = dateInput({ value: keep.due ?? txn?.billDueDate ?? defaults.billDueDate ?? '', clearable: true });
+        const fDue = refs.fDue = field('Next due date (optional)', due, { hint: 'For EMIs, insurance, investments and bills: when the next payment is due. Artha reminds you on the dashboard.' });
+        const syncDue = () => fDue.classList.toggle('hidden', !(isTracked(cat.value, sub.value) || txn?.billDueDate));
+        const pmOptions = (sel) => options(pm, [...pms({ keep: txn?.paymentMethodId }).map((p) => ({ value: p.id, label: p.name })), { value: '__card', label: '＋ Add a credit card…' }], { placeholder: 'Select payment method', value: sel });
+        let lastGood = txn?.paymentMethodId ?? defaults.paymentMethodId ?? lastPm();
+        pmOptions(lastGood);
+        pm.addEventListener('change', () => {
+          if (pm.value !== '__card') { lastGood = pm.value; return; }
+          pm.value = lastGood || ''; // the credit card is created in its own form (it needs billing-cycle settings), then selected here
+          cardForm(null, async () => { const before = new Set(state.meta.cards.map((c) => c.id)); await loadMeta(); const added = state.meta.cards.find((c) => !before.has(c.id)); const pmId = added && state.meta.paymentMethods.find((p) => p.cardId === added.id)?.id; lastGood = pmId ?? lastGood; pmOptions(lastGood); });
+        });
+        cat.addEventListener('change', () => { fillSubs(null); syncDue(); }); sub.addEventListener('change', syncDue); fillSubs(txn?.subCategoryId ?? defaults.subCategoryId); syncDue();
+        extra = [field('Category', cat), field('Sub-category', sub, { hint: 'Only sub-categories of the chosen category are shown.' }), field('Payment method', pm), fDate, fDue, field('Description', desc), field('Notes', notes)];
+      } else if (cur === 'income') {
+        const src = refs.src = h('input', { type: 'text', list: 'sources', maxlength: 100, value: txn?.source ?? '', placeholder: 'Salary, Freelance…' });
+        const acct = refs.acct = h('select');
+        options(acct, pms({ cards: false, keep: txn?.paymentMethodId }).map((p) => ({ value: p.id, label: p.name })), { placeholder: 'Select account', value: txn?.paymentMethodId });
+        extra = [field('Income source', src), h('datalist', { id: 'sources' }, ['Salary', 'Freelance', 'Business', 'Interest', 'Dividend', 'Gift', 'Rent received'].map((s) => h('option', { value: s }))), field('Receiving account', acct), fDate, field('Description', desc), field('Notes', notes)];
+      } else {
+        const from = refs.from = h('select'), to = refs.to = h('select'), a = pms({ cards: false, keep: txn?.paymentMethodId }).map((p) => ({ value: p.id, label: p.name }));
+        options(from, a, { placeholder: 'From account', value: txn?.paymentMethodId }); options(to, a, { placeholder: 'To account', value: txn?.toPaymentMethodId });
+        extra = [field('From', from), field('To', to), fDate, field('Description', desc), field('Notes', notes),
+          h('div', { class: 'alert full' }, 'Transfers between your own accounts are not income or expense and do not change your balance.')];
+      }
+      extra.forEach((e, i) => { if (['Description', 'Notes'].includes(e.querySelector?.('label')?.textContent) || e.className === 'alert full' || e.tagName === 'DATALIST') e.classList?.add('full'); });
+      grid.append(...extra); host.append(grid);
+      setTimeout(() => amount.focus(), 30);
+    }
+    draw();
+
+    const msg = h('div', { class: 'alert err hidden', role: 'alert' });
+    const submit = async (again, btn) => {
+      msg.classList.add('hidden');
+      const paise = toPaise(refs.amount.value);
+      if (!paise || paise <= 0) { msg.textContent = 'Enter a valid amount greater than zero (max 2 decimals).'; msg.classList.remove('hidden'); return; }
+      const body = { type: cur, date: refs.date.value, amountPaise: paise, description: refs.desc.value.trim(), notes: refs.notes.value.trim(), clientRequestId: editing ? undefined : ridv };
+      if (cur === 'expense') Object.assign(body, { categoryId: +refs.cat.value || null, subCategoryId: +refs.sub.value || null, paymentMethodId: +refs.pm.value || null, billDueDate: refs.fDue.classList.contains('hidden') ? null : (refs.due.value || null) });
+      else if (cur === 'income') Object.assign(body, { source: refs.src.value.trim(), paymentMethodId: +refs.acct.value || null });
+      else Object.assign(body, { paymentMethodId: +refs.from.value || null, toPaymentMethodId: +refs.to.value || null });
+      const label = btn.textContent; btn.disabled = true;
+      try {
+        editing ? await put('/transactions/' + txn.id, body) : await post('/transactions', body);
+        if (cur === 'expense' && body.paymentMethodId) localStorage.setItem('artha.lastPm', body.paymentMethodId);
+        toast(editing ? 'Changes saved' : cur === 'expense' ? 'Expense added' : cur === 'income' ? 'Income added' : 'Transfer recorded', 'ok');
+        onSaved?.();
+        if (again) { keep = {}; rid2(); draw(); } else close();
+      } catch (e) { if (!e.handled) { msg.textContent = e.message; msg.classList.remove('hidden'); } } finally { btn.disabled = false; btn.textContent = label; }
+    };
+    const rid2 = () => { ridv = uuid(); };
+    const b1 = h('button', { class: 'btn primary grow', onclick: (e) => submit(false, e.currentTarget) }, editing ? 'Save changes' : 'Save');
+    const b2 = editing ? null : h('button', { class: 'btn grow', onclick: (e) => submit(true, e.currentTarget) }, 'Save & add another');
+    return h('div', { class: 'stack' }, typeSel, host, msg, h('div', { class: 'row' }, b1, b2));
+  });
+}
+const lastPm = () => { const v = localStorage.getItem('artha.lastPm'); return v && pms().some((p) => String(p.id) === v) ? v : undefined; };
+
+/** Refund form for a specific expense (or with a picker when none is given). */
+export async function openRefundForm({ expenseId, onSaved } = {}) {
+  if (!expenseId) return pickExpenseForRefund(onSaved);
+  let data;
+  try { data = await get('/transactions/' + expenseId); } catch (e) { return fail(e); }
+  const e = data.transaction, remaining = e.amountPaise - e.refundedPaise;
+  if (remaining <= 0) return toast('This expense is already fully refunded.', 'err');
+  const isCard = !!e.cardId;
+  sheet('Record refund', (close) => {
+    const rid = uuid();
+    const amount = amountInput(rupeesStr(remaining)), date = dateInput({ value: today() < e.date ? e.date : today(), min: e.date });
+    const acct = h('select'); options(acct, pms({ cards: false }).map((p) => ({ value: p.id, label: p.name })), { placeholder: 'Select account', value: e.paymentMethodId && !isCard ? e.paymentMethodId : pms({ cards: false })[0]?.id });
+    const notes = h('textarea', { maxlength: 1000, placeholder: 'Reason / reference (optional)' });
+    const msg = h('div', { class: 'alert err hidden' });
+    const save = h('button', { class: 'btn primary block', onclick: async (ev) => {
+      msg.classList.add('hidden'); const paise = toPaise(amount.value);
+      if (!paise) { msg.textContent = 'Enter a valid refund amount.'; msg.classList.remove('hidden'); return; }
+      const btn = ev.currentTarget; btn.disabled = true;
+      try {
+        await post('/transactions', { type: 'refund', linkedTxnId: e.id, date: date.value, amountPaise: paise, paymentMethodId: isCard ? null : +acct.value || null, notes: notes.value.trim(), description: 'Refund: ' + (e.description || e.subCategory || e.category), clientRequestId: rid });
+        toast('Refund recorded', 'ok'); onSaved?.(); close();
+      } catch (er) { if (!er.handled) { msg.textContent = er.message; msg.classList.remove('hidden'); } } finally { btn.disabled = false; }
+    } }, 'Save refund');
+    return h('div', { class: 'stack' },
+      h('div', { class: 'card flat' }, h('div', { class: 'row between' }, h('b', null, e.description || e.subCategory || e.category), h('b', { class: 'amt' }, fmt(e.amountPaise))),
+        h('div', { class: 'small muted' }, `${fdate(e.date)} · ${e.category}${e.subCategory ? ' › ' + e.subCategory : ''} · ${e.cardName || e.paymentMethod}`),
+        h('div', { class: 'small' }, `Already refunded ${fmt(e.refundedPaise)} · refundable ${fmt(remaining)}`)),
+      field('Refund amount (₹)', amount, { hint: 'Partial refunds are allowed; total refunds can never exceed the original amount.' }), field('Refund date', date),
+      isCard ? h('div', { class: 'alert' }, `This was a credit card purchase. The refund reduces the ${e.cardName} statement for the cycle containing the refund date; it does not add cash and is not income. If that statement is already paid, it is carried forward as a credit.`)
+        : [field('Refund received in', acct), h('div', { class: 'alert' }, 'The refund reduces net expenses and increases your cash balance on the refund date. It is not counted as income.')],
+      field('Notes', notes), msg, save);
+  });
+}
+
+async function pickExpenseForRefund(onSaved) {
+  sheet('Choose the expense to refund', (close, body) => {
+    const list = h('div', { class: 'list' }, spinner());
+    const q = h('input', { type: 'search', placeholder: 'Search expenses (description, category, amount)…' });
+    const load = async () => {
+      try {
+        const r = await get('/transactions' + qs({ type: 'expense', q: q.value, pageSize: 100 }));
+        const rows = r.items.filter((t) => t.refundedPaise < t.amountPaise);
+        list.replaceChildren(...(rows.length ? rows.map((t) => h('button', { class: 'item', onclick: () => { close(); openRefundForm({ expenseId: t.id, onSaved }); } },
+          h('div', { class: 'grow' }, h('div', { class: 't' }, t.description || t.subCategory || t.category), h('div', { class: 's' }, `${fdate(t.date)} · ${t.category} · ${t.cardName || t.paymentMethod}`)),
+          h('div', { class: 'right' }, h('div', { class: 'amt t' }, fmt(t.amountPaise)), t.refundedPaise ? h('div', { class: 's' }, 'refunded ' + fmt(t.refundedPaise)) : null))) : [empty('🔍', 'No refundable expenses found')]));
+      } catch (e) { fail(e); }
+    };
+    q.addEventListener('input', debounce(load, 250)); load();
+    return h('div', { class: 'stack' }, q, list);
+  });
+}
+
+/** Full transaction detail with refund history and actions. */
+export async function openTxnDetail(id, onChange) {
+  let data;
+  try { data = await get('/transactions/' + id); } catch (e) { return fail(e); }
+  const t = data.transaction;
+  sheet('Transaction details', (close) => {
+    const row = (k, v) => v ? h('div', { class: 'row between', style: { padding: '6px 0', borderBottom: '1px solid var(--border)' } }, h('span', { class: 'muted' }, k), h('span', { style: { textAlign: 'right', maxWidth: '65%' } }, v)) : null;
+    const sign = t.type === 'income' ? '+' : t.type === 'refund' ? '+' : t.type === 'expense' ? '−' : '';
+    const refunds = data.refunds;
+    return h('div', { class: 'stack' },
+      h('div', { class: 'center' }, h('div', { class: 'muted small' }, cap(t.type)), h('div', { class: 'amt', style: { fontSize: '30px', fontWeight: 800 } }, sign + fmt(t.amountPaise)), t.status ? chip(cap(t.status) , t.status) : null),
+      h('div', null,
+        row('Date', fdate(t.date)), row('Description', t.description), row('Category', t.category ? `${t.category}${t.subCategory ? ' › ' + t.subCategory : ''}` : ''),
+        row(t.type === 'income' ? 'Received in' : t.type === 'transfer' ? 'From' : 'Payment method', t.paymentMethod || (t.type === 'refund' ? '' : '')), row('To', t.toPaymentMethod), row('Credit card', t.cardName),
+        row('Income source', t.source), row('Statement date', t.statementDate && fdate(t.statementDate)), row('Payment due', t.dueDate && fdate(t.dueDate)),
+        row('Notes', t.notes), row('Transaction ID', '#' + t.id), row('Linked to', t.linkedTxnId ? '#' + t.linkedTxnId : ''),
+        t.type === 'expense' && t.refundedPaise ? row('Refunded so far', fmt(t.refundedPaise)) : null),
+      refunds.length ? h('div', null, h('h3', { style: { margin: '8px 0' } }, 'Refund history'), ...refunds.map((r) => h('div', { class: 'row between', style: { padding: '6px 0' } },
+        h('div', null, h('div', null, fmt(r.amountPaise)), h('div', { class: 'small muted' }, `${fdate(r.date)}${r.notes ? ' · ' + r.notes : ''}`)),
+        h('button', { class: 'btn sm danger', onclick: async () => { if (await confirmDialog(`Delete this ${fmt(r.amountPaise)} refund?`, { danger: true, okLabel: 'Delete refund' })) { try { await del('/transactions/' + r.id); toast('Refund deleted'); close(); onChange?.(); } catch (e) { fail(e); } } } }, 'Delete')))) : null,
+      h('div', { class: 'row wrap' },
+        t.type !== 'refund' ? h('button', { class: 'btn grow', onclick: () => { close(); openTxnForm({ txn: t, onSaved: onChange }); } }, '✎ Edit') : null,
+        t.type === 'expense' && t.refundedPaise < t.amountPaise ? h('button', { class: 'btn grow', onclick: () => { close(); openRefundForm({ expenseId: t.id, onSaved: onChange }); } }, '↩ Refund') : null,
+        h('button', { class: 'btn danger grow', onclick: async () => {
+          const ok = await confirmDialog(`Delete this ${t.type} of ${fmt(t.amountPaise)}${t.description ? ' ("' + t.description + '")' : ''}? Balances, budgets and statements will be recalculated.`, { title: 'Delete transaction', danger: true, okLabel: 'Delete' });
+          if (!ok) return;
+          try { await del('/transactions/' + t.id); toast('Transaction deleted'); close(); onChange?.(); } catch (e) { fail(e); }
+        } }, '🗑 Delete')));
+  });
+}
+
+/** Records a (normally full) payment for a billed statement. */
+export function openPaymentForm(st, onSaved) {
+  sheet('Record card payment', (close) => {
+    const rid = uuid(), out = st.outstandingPaise;
+    const amount = amountInput(rupeesStr(out)), date = dateInput({ value: state.today < st.statementDate ? st.statementDate : state.today, min: st.statementDate, max: state.today });
+    const from = h('select'); options(from, pms({ cards: false }).map((p) => ({ value: p.id, label: p.name })), { placeholder: 'Pay from account', value: lastPay() });
+    const notes = h('input', { type: 'text', maxlength: 500, placeholder: 'Optional note' });
+    const msg = h('div', { class: 'alert err hidden' });
+    const save = h('button', { class: 'btn primary block', onclick: async (ev) => {
+      msg.classList.add('hidden'); const paise = toPaise(amount.value);
+      if (!paise) { msg.textContent = 'Enter a valid amount.'; msg.classList.remove('hidden'); return; }
+      const btn = ev.currentTarget; btn.disabled = true;
+      try { await post(`/statements/${st.key}/payments`, { amountPaise: paise, date: date.value, fromPaymentMethodId: +from.value || null, notes: notes.value.trim(), clientRequestId: rid }); localStorage.setItem('artha.lastPay', from.value); toast('Payment recorded', 'ok'); onSaved?.(); close(); }
+      catch (er) { if (!er.handled) { msg.textContent = er.message; msg.classList.remove('hidden'); } } finally { btn.disabled = false; }
+    } }, 'Record payment');
+    return h('div', { class: 'stack' },
+      h('div', { class: 'card flat' }, h('b', null, st.cardName), h('div', { class: 'small muted' }, `Statement ${fdate(st.statementDate)} · due ${fdate(st.dueDate)}`), h('div', { class: 'row between', style: { marginTop: '6px' } }, h('span', null, 'Outstanding'), h('b', { class: 'amt' }, fmt(out)))),
+      field('Amount paid (₹)', amount, { hint: 'Normally the full statement amount.' }), field('Actual payment date', date), field('Paid from', from), field('Note', notes),
+      h('div', { class: 'alert' }, 'A card payment is not a new expense: the purchases were already counted when they happened, and this amount was already reserved in your available balance.'), msg, save);
+  });
+}
+const lastPay = () => { const v = localStorage.getItem('artha.lastPay'); return v && pms({ cards: false }).some((p) => String(p.id) === v) ? v : undefined; };
+
+/** Quick action: choose a billed, unpaid statement and pay it. */
+export async function pickStatementToPay(onSaved) {
+  let r; try { r = await get('/statements'); } catch (e) { return fail(e); }
+  const s = r.sections, list = [...s.overdue, ...s.currentMonth, ...s.nextMonth, ...s.future].filter((v) => v.billed && v.outstandingPaise > 0);
+  if (!list.length) return toast('No billed statements are waiting for payment.', '');
+  sheet('Record credit card payment', (close) => h('div', { class: 'list' }, list.map((v) => h('button', { class: 'item', onclick: () => { close(); openPaymentForm(v, onSaved); } },
+    h('div', { class: 'grow' }, h('div', { class: 't' }, v.cardName), h('div', { class: 's' }, `Statement ${fdate(v.statementDate)} · due ${fdate(v.dueDate)}`)),
+    h('div', { class: 'right' }, h('div', { class: 'amt t' }, fmt(v.outstandingPaise)), chip(cap(v.status), v.status))))));
+}
+
+export async function refreshMeta() { await loadMeta(); }

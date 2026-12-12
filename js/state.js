@@ -1,0 +1,29 @@
+import { get } from './api.js';
+import { monthOf } from './util.js';
+
+export const state = { meta: null, today: null, month: null, user: null };
+const listeners = new Set();
+export const onMetaChange = (f) => { listeners.add(f); return () => listeners.delete(f); };
+
+export async function loadMeta() {
+  state.meta = await get('/bootstrap');
+  state.today = state.meta.today; state.user = state.meta.user;
+  state.month ||= monthOf(state.today);
+  applyTheme(state.meta.settings.theme);
+  listeners.forEach((f) => f());
+  return state.meta;
+}
+
+export function applyTheme(theme) {
+  const dark = theme === 'dark' || (theme !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  document.querySelector('meta[name=theme-color]')?.setAttribute('content', dark ? '#0b1020' : '#4f46e5');
+}
+
+export const cats = (activeOnly = true, keep) => state.meta.categories.filter((c) => (!activeOnly || c.active || c.id === keep));
+export const subsOf = (catId, activeOnly = true, keep) => state.meta.subCategories.filter((s) => s.categoryId === Number(catId) && (!activeOnly || s.active || s.id === keep));
+export const pms = ({ cards = true, activeOnly = true, keep } = {}) =>
+  state.meta.paymentMethods.filter((p) => (cards || p.type !== 'credit_card') && (!activeOnly || p.active || p.id === keep));
+export const pmName = (id) => state.meta.paymentMethods.find((p) => p.id === id)?.name || '';
+export const catName = (id) => state.meta.categories.find((c) => c.id === id)?.name || '';
+export const PM_TYPES = { cash: 'Cash', upi: 'UPI', bank: 'Bank Account', debit_card: 'Debit Card', credit_card: 'Credit Card', other: 'Other' };
