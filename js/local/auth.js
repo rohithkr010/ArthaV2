@@ -51,7 +51,7 @@ export class Auth {
   status() {
     const state = this.resolve(false);
     return { setupRequired: !this.hasProfile(), demo: this.demo, registrationOpen: !this.hasProfile(), state, user: this.user(), localUser: true,
-      biometricAvailable: !!this.rec?.credentials?.length, lockTimeoutSeconds: this.timeoutSeconds() };
+      biometricAvailable: !!this.rec?.credentials?.length, lockTimeoutSeconds: this.timeoutSeconds(), pinLength: this.rec?.pinLength ?? null };
   }
 
   async register(username, displayName, pin, givenCode) {
@@ -61,7 +61,7 @@ export class Auth {
     const e = validatePin(pin); if (e) throw bad(e);
     // the sign-up screen creates the code first and makes the user save it; only then is the account created with that exact code
     const code = /^[A-Z2-9]{4}(-[A-Z2-9]{4}){3}$/.test(givenCode ?? '') ? givenCode : newRecoveryCode(), salt = crypto.getRandomValues(new Uint8Array(16)), rsalt = crypto.getRandomValues(new Uint8Array(16));
-    const rec = { username, displayName: (displayName ?? '').trim().slice(0, 60) || username, salt: b64(salt), hash: await hash(pin, salt), iter: ITER, rsalt: b64(rsalt), rhash: await hash(norm(code), rsalt), failed: 0, lockedUntil: 0, credentials: [], createdAt: new Date().toISOString() };
+    const rec = { username, displayName: (displayName ?? '').trim().slice(0, 60) || username, salt: b64(salt), hash: await hash(pin, salt), iter: ITER, rsalt: b64(rsalt), rhash: await hash(norm(code), rsalt), failed: 0, lockedUntil: 0, credentials: [], pinLength: pin.length, createdAt: new Date().toISOString() };
     await this.store.mutate((d) => { d.auth = rec; });
     return { recoveryCode: code, seeded: false };
   }
@@ -70,7 +70,11 @@ export class Auth {
     const r = this.rec;
     if (r.lockedUntil > this.clock.now()) throw fail(429, 'pin_locked', `Too many wrong attempts. Try again in ${Math.ceil((r.lockedUntil - this.clock.now()) / 1000)} seconds.`);
     const ok = secret != null && ctEq(await hash(recovery ? norm(secret) : String(secret), unb64(recovery ? r.rsalt : r.salt), r.iter), recovery ? r.rhash : r.hash);
-    if (ok) { if (r.failed || r.lockedUntil) await this.store.mutate((d) => { d.auth.failed = 0; d.auth.lockedUntil = 0; }); return true; }
+    if (ok) {
+      const len = !recovery ? String(secret).length : null;
+      if (r.failed || r.lockedUntil || (len && r.pinLength !== len)) await this.store.mutate((d) => { d.auth.failed = 0; d.auth.lockedUntil = 0; if (len) d.auth.pinLength = len; });
+      return true;
+    }
     const failed = r.failed + 1;
     const until = failed >= MAX_FAILURES ? this.clock.now() + Math.min(3600, 30 * (1 << Math.min(failed - MAX_FAILURES, 7))) * 1000 : 0;
     await this.store.mutate((d) => { d.auth.failed = failed; d.auth.lockedUntil = until; });
@@ -95,7 +99,7 @@ export class Auth {
     const e = validatePin(next); if (e) throw bad(e);
     if (!(await this.verify(current, false))) throw fail(401, 'invalid_pin', 'Current PIN is incorrect.');
     const salt = crypto.getRandomValues(new Uint8Array(16)), h = await hash(next, salt);
-    await this.store.mutate((d) => { Object.assign(d.auth, { salt: b64(salt), hash: h, iter: ITER }); });
+    await this.store.mutate((d) => { Object.assign(d.auth, { salt: b64(salt), hash: h, iter: ITER, pinLength: next.length }); });
   }
   /** Resets the PIN with the one-time recovery code, ends the session and issues a fresh recovery code. */
   async recover(username, code, newPin) {
@@ -104,13 +108,13 @@ export class Auth {
     if (!(await this.verify(code, true))) throw fail(401, 'invalid_credentials', 'Invalid username or recovery code.');
     const salt = crypto.getRandomValues(new Uint8Array(16)), rsalt = crypto.getRandomValues(new Uint8Array(16)), fresh = newRecoveryCode();
     const [h, rh] = [await hash(newPin, salt), await hash(norm(fresh), rsalt)];
-    await this.store.mutate((d) => { Object.assign(d.auth, { salt: b64(salt), hash: h, iter: ITER, rsalt: b64(rsalt), rhash: rh }); });
+    await this.store.mutate((d) => { Object.assign(d.auth, { salt: b64(salt), hash: h, iter: ITER, rsalt: b64(rsalt), rhash: rh, pinLength: newPin.length }); });
     this.logout(); return { recoveryCode: fresh };
   }
   /** Demo seeding only: creates the profile without the interactive flow. */
   async createDirect(username, displayName, pin) {
     const salt = crypto.getRandomValues(new Uint8Array(16)), rsalt = crypto.getRandomValues(new Uint8Array(16));
-    const rec = { username, displayName, salt: b64(salt), hash: await hash(pin, salt), iter: ITER, rsalt: b64(rsalt), rhash: await hash(norm(newRecoveryCode()), rsalt), failed: 0, lockedUntil: 0, credentials: [], createdAt: new Date().toISOString() };
+    const rec = { username, displayName, salt: b64(salt), hash: await hash(pin, salt), iter: ITER, rsalt: b64(rsalt), rhash: await hash(norm(newRecoveryCode()), rsalt), failed: 0, lockedUntil: 0, credentials: [], pinLength: pin.length, createdAt: new Date().toISOString() };
     await this.store.mutate((d) => { d.auth = rec; });
   }
 

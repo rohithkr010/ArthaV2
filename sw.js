@@ -1,6 +1,6 @@
 // Artha service worker: the whole app is cached so it works offline once opened. All data lives on the device (IndexedDB),
 // so there is nothing sensitive in this cache. Bump VERSION when files change; old caches are removed on activate.
-const VERSION = 'artha-v6';
+const VERSION = 'artha-v7';
 const SHELL = ['./', './index.html', './css/app.css', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png', './icons/maskable-512.png', './icons/icon.svg',
   './js/app.js', './js/util.js', './js/api.js', './js/ui.js', './js/charts.js', './js/state.js', './js/forms.js', './js/webauthn.js', './js/backup.js',
   './js/views/auth.js', './js/views/dashboard.js', './js/views/transactions.js', './js/views/cards.js', './js/views/budgets.js', './js/views/reports.js', './js/views/todos.js', './js/views/master.js', './js/views/settings.js',

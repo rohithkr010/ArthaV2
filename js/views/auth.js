@@ -8,12 +8,12 @@ import { restoreBackup, saveRecoveryFile } from '../backup.js';
 const restoreBtn = () => (ctx.demo ? null : h('button', { class: 'btn ghost', onclick: restoreBackup }, '⬆ Restore from backup'));
 
 /** PIN entry with dots and a numeric keypad; also accepts the physical keyboard. */
-export function pinPad({ onSubmit, min = 4, max = 8, label = '' }) {
+export function pinPad({ onSubmit, min = 4, max = 8, label = '', autoLength = null }) {
   let pin = '', locked = false;
   const dots = h('div', { class: 'dots', 'aria-live': 'polite' });
   const msg = h('div', { class: 'small neg', role: 'alert', style: { minHeight: '18px' } });
-  const draw = () => { dots.replaceChildren(...Array.from({ length: Math.max(min, pin.length) }, (_, i) => h('i', { class: i < pin.length ? 'f' : '' }))); dots.setAttribute('aria-label', `${pin.length} digits entered`); };
-  const press = (d) => { if (locked || pin.length >= max) return; pin += d; msg.textContent = ''; draw(); };
+  const draw = () => { dots.replaceChildren(...Array.from({ length: Math.max(autoLength || min, pin.length) }, (_, i) => h('i', { class: i < pin.length ? 'f' : '' }))); dots.setAttribute('aria-label', `${pin.length} digits entered`); };
+  const press = (d) => { if (locked || pin.length >= max) return; pin += d; msg.textContent = ''; draw(); if (autoLength && pin.length === autoLength) setTimeout(submit, 120); };   // signs in by itself once the PIN is complete
   const back = () => { pin = pin.slice(0, -1); draw(); };
   const submit = async () => {
     if (pin.length < min) { msg.textContent = `Enter at least ${min} digits`; return; }
@@ -46,7 +46,7 @@ export function renderSetup(root, done) {
     box.replaceChildren(logo(), h('h1', null, 'Create your PIN'), p.el, h('button', { class: 'btn ghost', onclick: step1 }, '← Back'));
   };
   const step3 = (first) => {
-    const p = pinPad({ label: 'Confirm your PIN', onSubmit: async (pin) => {
+    const p = pinPad({ label: 'Confirm your PIN', autoLength: first.length, onSubmit: async (pin) => {
       if (pin !== first) throw new Error('The PINs do not match. Try again, or go back to choose a new PIN.');
       const r = await post('/auth/prepare-register');   // the account is NOT created yet: the user must save the recovery code first
       step4(r.recoveryCode, pin);
@@ -74,7 +74,7 @@ export function renderSetup(root, done) {
   step1(); root.replaceChildren(h('div', { class: 'auth' }, box));
 }
 
-export function renderLogin(root, { demo, localUser, user }, done) {
+export function renderLogin(root, { demo, localUser, user, pinLength }, done) {
   if (localUser && user) localStorage.setItem('artha.user', user.username);
   const username = h('input', { type: 'text', autocomplete: 'username', value: localStorage.getItem('artha.user') || (demo ? 'demo' : ''), placeholder: 'Username', maxlength: 32, 'aria-label': 'Username' });
   const box = h('div', { class: 'box' });
@@ -83,7 +83,7 @@ export function renderLogin(root, { demo, localUser, user }, done) {
       if (!username.value.trim()) throw new Error('Enter your username');
       await post('/auth/login', { username: username.value.trim(), pin });
       localStorage.setItem('artha.user', username.value.trim()); done();
-    } });
+    }, autoLength: pinLength });
     box.replaceChildren(logo(), h('h1', null, 'Sign in'), demo && h('div', { class: 'alert warn' }, 'Demo mode · username "demo", PIN 246810. This is sample data in a separate database.'),
       h('div', { style: { textAlign: 'left' } }, localUser ? null : field('Username', username)), p.el,
       h('button', { class: 'btn ghost', onclick: recover }, 'Forgot PIN? Use recovery code'), restoreBtn());
@@ -108,7 +108,7 @@ export function renderLogin(root, { demo, localUser, user }, done) {
 /** Full-screen lock overlay. Resolves nothing: calls onUnlocked after a verified PIN or biometric. */
 export async function renderLock(root, status, { onUnlocked, onLogout }) {
   const box = h('div', { class: 'box' });
-  const p = pinPad({ label: 'Enter your PIN to unlock', onSubmit: async (pin) => { await post('/auth/unlock', { pin }); onUnlocked(); } });
+  const p = pinPad({ label: 'Enter your PIN to unlock', autoLength: status.pinLength, onSubmit: async (pin) => { await post('/auth/unlock', { pin }); onUnlocked(); } });
   const bio = h('button', { class: 'btn block hidden', onclick: async () => { try { await unlockWithBiometric(); onUnlocked(); } catch (e) { toast(e.message || 'Biometric unlock was cancelled', 'err'); } } }, '🔐 Unlock with fingerprint / face');
   box.append(logo(), h('h1', null, 'Artha is locked'), h('div', { class: 'muted' }, status.user?.displayName || ''), p.el, bio, h('button', { class: 'btn ghost', onclick: onLogout }, 'Sign out'));
   root.replaceChildren(h('div', { class: 'auth' }, box));

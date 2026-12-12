@@ -396,6 +396,14 @@ test('sign-up: the recovery code is prepared first and the account is created wi
   await H('POST', '/auth/logout'); await H('POST', '/auth/recover', { username: 'asha', recoveryCode: prep.recoveryCode, newPin: '205837' });
   await rejects(H('POST', '/auth/prepare-register'), 403);
 });
+test('PIN length is remembered (new accounts, old accounts after one sign-in, PIN change) so the keypad can sign in by itself', async () => {
+  const name = `artha-test-${Date.now()}-l`; created.push(name); await local.init({ dbName: name }); const H = local.handle;
+  await H('POST', '/auth/register', { username: 'asha', displayName: 'A', pin: '4829' }); eq((await H('GET', '/auth/status')).pinLength, 4);
+  await H('POST', '/auth/logout'); await H('POST', '/auth/login', { username: 'asha', pin: '4829' }); await H('POST', '/auth/pin/change', { currentPin: '4829', newPin: '73910428' }); eq((await H('GET', '/auth/status')).pinLength, 8);
+  await local.ctx.store.mutate((d) => { delete d.auth.pinLength; }); eq((await H('GET', '/auth/status')).pinLength, null, 'older accounts do not know it yet');
+  await H('POST', '/auth/lock'); await H('POST', '/auth/unlock', { pin: '73910428' }); eq((await H('GET', '/auth/status')).pinLength, 8, 'learned on the next successful sign-in');
+  await H('POST', '/auth/logout'); await rejects(H('POST', '/auth/login', { username: 'asha', pin: '1111' }), 401); eq((await H('GET', '/auth/status')).pinLength, 8);
+});
 test('backup restore replaces all data', async () => {
   const k = await fresh(); await k.exp('2026-12-05', 123, k.pm('Cash')); const snap = structuredClone(local.ctx.store.data);
   await k.exp('2026-12-06', 456, k.pm('Cash')); eq(local.ctx.store.data.txns.length, 2); await local.ctx.store.replaceAll(snap); eq(local.ctx.store.data.txns.length, 1); eq(local.ctx.store.data.txns[0].amountPaise, 123);

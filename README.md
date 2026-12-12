@@ -14,7 +14,7 @@ powershell -File serve.ps1 -Port 5090      # run inside this folder
 # or:  npx serve .   /   python -m http.server 5090
 ```
 Open `http://localhost:5090/` (real data) or `http://localhost:5090/?demo` (demo data, PIN `246810`).
-Run the automated tests by opening **`/tests/index.html`**; the summary line shows e.g. `48 / 48 passed`.
+Run the automated tests by opening **`/tests/index.html`**; the summary line shows e.g. `49 / 49 passed`.
 
 ## Features
 Dashboard with 12 summary cards, month/year picker, charts and a balance breakdown · income, expense, refund and transfer entry · category / sub-category / payment-method / credit-card masters (activate/deactivate, icons, colours; nothing hard-coded) · credit card billing-cycle engine with statements, due dates, manual corrections, statuses and full-statement payments · budgets (overall, category, sub-category) · reports with drill-down and filters · **Excel (.xlsx)** summary / detailed / complete exports · **PDF** report via the browser's *Save as PDF* · daily to-do list · PIN lock with biometric unlock, auto-lock, recovery code · light/dark theme · installable, works offline · backup & restore (also available on the sign-in screen) · **dashboard reminders** for card bills, EMIs / insurance / bills with a due date (set per category or sub-category in Master Settings) and timed to-do tasks · dates shown as dd/MMM/yyyy (e.g. 22/Jul/2026).
@@ -45,7 +45,7 @@ Every save is **atomic**: the change is validated and applied to an in-memory co
 
 ## Security — read this
 There is no server, so protection is **app-level and device-level**, not server-side:
-* The PIN is never stored: only a salted PBKDF2-SHA256 hash (210,000 iterations). Weak PINs are rejected; 5 wrong attempts trigger an increasing lockout; the app locks after inactivity, when you switch away for too long, or manually; the one-time recovery code is hashed too and rotates when used.
+* The PIN is never stored: only a salted PBKDF2-SHA256 hash (210,000 iterations). The keypad signs you in by itself as soon as the last digit of your PIN is entered (Artha remembers only the PIN's length for this; accounts created earlier learn it after one normal sign-in). Weak PINs are rejected; 5 wrong attempts trigger an increasing lockout; the app locks after inactivity, when you switch away for too long, or manually; the one-time recovery code is hashed too and rotates when used.
 * Biometric unlock uses real WebAuthn (platform authenticator) and verifies the signature locally against the stored public key.
 * **Restoring a backup on a device that already holds an account requires the recovery code (not the PIN) when the app is locked or signed out**, so someone holding the phone cannot overwrite your data. Wrong attempts count towards the normal PIN lockout. (On a new, empty device nothing is asked.) When you create your account, you must save the recovery code as a file in a place you choose (Save-as dialog, share sheet or download) before the account is created.
 * **The lock keeps people out of the app; it does not encrypt the stored data.** Someone with full access to your unlocked device, its browser profile or a backup file could read the data. Use your phone's own screen lock/encryption, and keep backup files private.
