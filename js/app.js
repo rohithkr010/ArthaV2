@@ -65,14 +65,14 @@ document.addEventListener('visibilitychange', async () => {
 // ---------- shell ----------
 function mountShell() {
   shellMounted = true;
-  const side = h('nav', { class: 'side', 'aria-label': 'Main' }, h('div', { class: 'brand' }, h('span', { class: 'logo', style: { width: '36px', height: '36px', fontSize: '20px', borderRadius: '11px', background: 'linear-gradient(135deg,#4f46e5,#7c3aed)', color: '#fff', display: 'grid', placeItems: 'center' } }, '₹'), 'Artha'),
+  const side = h('nav', { class: 'side', 'aria-label': 'Main' }, h('a', { class: 'brand', href: '#/dashboard', 'aria-label': 'Artha \u2013 go to the dashboard' }, h('span', { class: 'logo', style: { width: '36px', height: '36px', fontSize: '20px', borderRadius: '11px', background: 'linear-gradient(135deg,#4f46e5,#7c3aed)', color: '#fff', display: 'grid', placeItems: 'center' } }, '₹'), 'Artha'),
     ...NAV.map((n) => h('a', { href: '#/' + n.id, dataset: { nav: n.id } }, h('span', null, n.icon), n.label)),
     h('div', { class: 'foot stack sm' }, h('div', { class: 'small muted', style: { padding: '0 12px' } }, state.user?.displayName), h('button', { class: 'btn', onclick: lockNow }, '🔒 Lock now')));
   const bottom = h('nav', { class: 'bottomnav', 'aria-label': 'Primary' },
     ...['dashboard', 'transactions', 'cards', 'budgets'].map((id) => { const n = NAV.find((x) => x.id === id); return h('a', { href: '#/' + id, dataset: { nav: id } }, h('span', { class: 'ico' }, n.icon), n.label.replace('Credit ', '')); }),
     h('button', { onclick: openMore, dataset: { nav: 'more' } }, h('span', { class: 'ico' }, '☰'), 'More'));
   const main = h('main', { class: 'main', id: 'view', tabindex: -1 });
-  const top = h('header', { class: 'topbar' }, h('div', { class: 'title', id: 'ttl' }, 'Artha'), status?.demo ? h('a', { class: 'chip due', href: location.pathname, title: 'Leave the demo', style: { textDecoration: 'none' } }, 'DEMO DATA · exit') : null,
+  const top = h('header', { class: 'topbar' }, h('a', { class: 'topbrand', href: '#/dashboard', 'aria-label': 'Artha \u2013 go to the dashboard' }, h('span', { class: 'lg' }, '\u20B9'), 'Artha'), h('span', { class: 'title', id: 'ttl' }, ''), status?.demo ? h('a', { class: 'chip due', href: location.pathname, title: 'Leave the demo', style: { textDecoration: 'none' } }, 'DEMO DATA · exit') : null,
     h('button', { class: 'btn ghost sm', 'aria-label': 'Lock app', onclick: lockNow }, '🔒'));
   const fab = h('button', { class: 'fab', 'aria-label': 'Add income or expense', onclick: () => openTxnForm({ onSaved: () => route() }) }, '+');
   root.replaceChildren(h('div', { class: 'shell' }, side, h('div', null, top, main)), bottom, fab);

@@ -26,7 +26,7 @@ Artha now runs **entirely on your phone**. There is no server and nothing to pay
 1. Open that address on your phone.
 2. **Android (Chrome):** menu (⋮) → **Install app** (or **Add to Home screen**).  
    **iPhone (Safari):** Share button → **Add to Home Screen**.
-3. Open Artha from the new icon, create your PIN, and **save the recovery code** it shows you.
+3. Open Artha from the new icon, create your PIN, then **save the recovery code file** (required: the account is created only after the file is saved).
 4. Optional: *Settings → Biometric unlock* to use your fingerprint or face.
 
 The same address works on a computer (Chrome / Edge: install icon in the address bar) — but each device keeps its **own separate data** unless you move a backup file between them (Settings → Your data & backup).

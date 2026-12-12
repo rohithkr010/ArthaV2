@@ -207,3 +207,10 @@ select,input,textarea{max-width:100%}
 input[type=time]{width:100%;padding:11px 12px;border-radius:12px;border:1px solid var(--border);background:var(--surface);min-height:44px;outline:none}
 
 .rpt-foot .btn{white-space:nowrap;flex:none}
+
+/* app name in the top bar (also a link to the dashboard) */
+.topbrand{display:flex;align-items:center;gap:8px;font-weight:800;font-size:17px;color:inherit;text-decoration:none;flex:none}
+.topbrand .lg{width:28px;height:28px;border-radius:9px;background:linear-gradient(135deg,#4f46e5,#7c3aed);color:#fff;display:grid;place-items:center;font-size:16px}
+.topbar .title{font-weight:600;font-size:14px;color:var(--muted);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.topbar .title:not(:empty)::before{content:'\00B7\00A0'}
+.side .brand{text-decoration:none;color:inherit}

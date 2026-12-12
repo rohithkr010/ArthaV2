@@ -22,7 +22,7 @@ async function hash(secret, saltBytes, iterations = ITER) {
   return b64(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: saltBytes, iterations }, key, 256));
 }
 const norm = (s) => String(s ?? '').replace(/[-\s]/g, '').toUpperCase();
-function newRecoveryCode() {
+export function newRecoveryCode() {
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; const r = crypto.getRandomValues(new Uint8Array(16));
   const chars = [...r].map((x) => alphabet[x % alphabet.length]);
   return [0, 1, 2, 3].map((g) => chars.slice(g * 4, g * 4 + 4).join('')).join('-');
@@ -54,12 +54,13 @@ export class Auth {
       biometricAvailable: !!this.rec?.credentials?.length, lockTimeoutSeconds: this.timeoutSeconds() };
   }
 
-  async register(username, displayName, pin) {
+  async register(username, displayName, pin, givenCode) {
     if (this.hasProfile()) throw fail(403, 'registration_closed', 'An account already exists on this device.');
     username = (username ?? '').trim();
     if (!/^[A-Za-z0-9_.-]{3,32}$/.test(username)) throw bad('Username must be 3-32 letters, digits, dot, dash or underscore.');
     const e = validatePin(pin); if (e) throw bad(e);
-    const code = newRecoveryCode(), salt = crypto.getRandomValues(new Uint8Array(16)), rsalt = crypto.getRandomValues(new Uint8Array(16));
+    // the sign-up screen creates the code first and makes the user save it; only then is the account created with that exact code
+    const code = /^[A-Z2-9]{4}(-[A-Z2-9]{4}){3}$/.test(givenCode ?? '') ? givenCode : newRecoveryCode(), salt = crypto.getRandomValues(new Uint8Array(16)), rsalt = crypto.getRandomValues(new Uint8Array(16));
     const rec = { username, displayName: (displayName ?? '').trim().slice(0, 60) || username, salt: b64(salt), hash: await hash(pin, salt), iter: ITER, rsalt: b64(rsalt), rhash: await hash(norm(code), rsalt), failed: 0, lockedUntil: 0, credentials: [], createdAt: new Date().toISOString() };
     await this.store.mutate((d) => { d.auth = rec; });
     return { recoveryCode: code, seeded: false };

@@ -389,6 +389,13 @@ test('backup folder: latest file is overwritten, once per day; permission is res
   await B.writeBackupToFolder({ dir: mkDir('granted') }); eq(JSON.parse(files[B.FILE_LATEST]).data.txns.length, 2, 'same file now holds the latest data');
   localStorage.removeItem('artha.lastBackup.' + local.ctx.store.name);
 });
+test('sign-up: the recovery code is prepared first and the account is created with that exact code', async () => {
+  const name = `artha-test-${Date.now()}-p`; created.push(name); await local.init({ dbName: name }); const H = local.handle;
+  const prep = await H('POST', '/auth/prepare-register'); truthy(/^[A-Z2-9]{4}(-[A-Z2-9]{4}){3}$/.test(prep.recoveryCode)); truthy(!local.ctx.auth.hasProfile(), 'no account before the code is saved');
+  const reg = await H('POST', '/auth/register', { username: 'asha', displayName: 'A', pin: '482915', recoveryCode: prep.recoveryCode }); eq(reg.recoveryCode, prep.recoveryCode);
+  await H('POST', '/auth/logout'); await H('POST', '/auth/recover', { username: 'asha', recoveryCode: prep.recoveryCode, newPin: '205837' });
+  await rejects(H('POST', '/auth/prepare-register'), 403);
+});
 test('backup restore replaces all data', async () => {
   const k = await fresh(); await k.exp('2026-12-05', 123, k.pm('Cash')); const snap = structuredClone(local.ctx.store.data);
   await k.exp('2026-12-06', 456, k.pm('Cash')); eq(local.ctx.store.data.txns.length, 2); await local.ctx.store.replaceAll(snap); eq(local.ctx.store.data.txns.length, 1); eq(local.ctx.store.data.txns[0].amountPaise, 123);

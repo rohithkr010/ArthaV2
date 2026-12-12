@@ -48,24 +48,29 @@ export function renderSetup(root, done) {
   const step3 = (first) => {
     const p = pinPad({ label: 'Confirm your PIN', onSubmit: async (pin) => {
       if (pin !== first) throw new Error('The PINs do not match. Try again, or go back to choose a new PIN.');
-      const r = await post('/auth/register', { username: username.value.trim(), displayName: display.value.trim(), pin });
-      step4(r.recoveryCode);
+      const r = await post('/auth/prepare-register');   // the account is NOT created yet: the user must save the recovery code first
+      step4(r.recoveryCode, pin);
     } });
     box.replaceChildren(logo(), h('h1', null, 'Confirm your PIN'), p.el, h('button', { class: 'btn ghost', onclick: step2 }, '← Back — choose a different PIN'));
   };
-  const step4 = (code) => {
-    const ok = h('input', { type: 'checkbox', id: 'saved' });
-    const go = h('button', { class: 'btn primary block', disabled: true, onclick: done }, 'Open Artha');
-    ok.addEventListener('change', () => { go.disabled = !ok.checked; });
+  const step4 = (code, pin) => {
+    let saved = false;
+    const msg = h('div', { class: 'alert err hidden', role: 'alert' });
+    const go = h('button', { class: 'btn primary block', disabled: true, onclick: async (e) => {
+      if (!saved) return; e.currentTarget.disabled = true;
+      try { await post('/auth/register', { username: username.value.trim(), displayName: display.value.trim(), pin, recoveryCode: code }); done(); }
+      catch (er) { msg.textContent = er.message; msg.classList.remove('hidden'); e.currentTarget.disabled = false; }
+    } }, 'Create my account');
+    const saveBtn = h('button', { class: 'btn primary block', onclick: async () => {
+      if (await saveRecoveryFile(code, username.value.trim())) { saved = true; go.disabled = false; saveBtn.textContent = '\u2714 Recovery code file saved'; saveBtn.classList.remove('primary'); toast('Recovery code file saved', 'ok'); }
+    } }, '\u2B07 Save recovery code as a file');
     box.replaceChildren(logo(), h('h1', null, 'Save your recovery code'),
-      h('p', { class: 'muted' }, 'If you forget your PIN, this one-time code is the only way back in. It is shown once and never stored in readable form.'),
-      h('div', { class: 'code', 'aria-label': 'Recovery code' }, code),
-      h('button', { class: 'btn primary block', onclick: async () => { if (await saveRecoveryFile(code, username.value.trim())) { ok.checked = true; go.disabled = false; toast('Recovery code file saved', 'ok'); } } }, '⬇ Save recovery code as a file'),
-      h('div', { class: 'small muted' }, 'Choose where to keep it (your phone\u2019s Files, Google Drive, email to yourself…). Store it somewhere other than this device too.'),
+      h('p', { class: 'muted' }, 'If you forget your PIN, this one-time code is the only way back in. Saving it is required: your account is created only after you save the file.'),
+      h('div', { class: 'code', 'aria-label': 'Recovery code' }, code), saveBtn,
+      h('div', { class: 'small muted' }, 'Choose where to keep it (your phone\u2019s Files, Google Drive, email to yourself\u2026). Store it somewhere other than this device too.'),
       h('button', { class: 'btn block', onclick: () => navigator.clipboard?.writeText(code).then(() => toast('Copied', 'ok')) }, 'Copy code'),
-      h('label', { class: 'check', for: 'saved', style: { textAlign: 'left' } }, ok, 'I have saved my recovery code somewhere safe'), go);
-  };
-  box.append(h('div', { class: 'stack sm', style: { marginTop: '14px' } }, restoreBtn(), h('a', { href: '?demo', class: 'muted small' }, 'Just looking? Try it with demo data')));
+      msg, go, h('div', { class: 'small muted' }, 'The button above unlocks after the file has been saved.'));
+  };  box.append(h('div', { class: 'stack sm', style: { marginTop: '14px' } }, restoreBtn(), h('a', { href: '?demo', class: 'muted small' }, 'Just looking? Try it with demo data')));
   step1(); root.replaceChildren(h('div', { class: 'auth' }, box));
 }
 

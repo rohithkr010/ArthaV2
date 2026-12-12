@@ -8,7 +8,7 @@ import { NO_FILTER } from '../core/ledger.js';
 import { ApiException, fail, bad } from '../core/errors.js';
 import { sumBy, sortBy } from '../core/util.js';
 import { Store } from './store.js';
-import { Auth, TIMEOUT_CHOICES, DEFAULT_TIMEOUT } from './auth.js';
+import { Auth, TIMEOUT_CHOICES, DEFAULT_TIMEOUT, newRecoveryCode } from './auth.js';
 import * as F from './finance.js';
 
 export const ctx = { store: null, auth: null, demo: false, clock: { now: () => Date.now(), today: () => D.todayIst() } };
@@ -94,8 +94,9 @@ const idp = (p) => Number(p.id);
 
 // auth (usable while locked / signed out)
 route('GET', '/auth/status', () => ctx.auth.status(), { open: true, noTouch: true });
+route('POST', '/auth/prepare-register', () => { if (ctx.auth.hasProfile()) throw fail(403, 'registration_closed', 'An account already exists on this device.'); return { recoveryCode: newRecoveryCode() }; }, { open: true });
 route('POST', '/auth/register', async ({ body }) => {
-  const r = await ctx.auth.register(body.username, body.displayName, body.pin);
+  const r = await ctx.auth.register(body.username, body.displayName, body.pin, body.recoveryCode);
   await mutate((d) => { if (!d.categories.length) F.seedDefaults(ctx.store, d); });   // safe to repeat (e.g. a double tap)
   await ctx.auth.login(body.username, body.pin);
   return { user: ctx.auth.user(), recoveryCode: r.recoveryCode };
