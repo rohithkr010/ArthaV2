@@ -55,7 +55,7 @@ There is no server, so protection is **app-level and device-level**, not server-
 **Excel:** `Financial Summary`, `Category Summary`, `Sub-category Summary` (category subtotals, grand total adds subtotals only), `Transaction Details` (one traceable row per transaction), `Refund Details`, `Credit Card Payments`, `Credit Card Dues` (current vs next month, confirmed vs estimated), `Income Details`, `Payment Method Summary`, `Budget Summary`, `Cash Flow`, plus one sheet per category generated from the master. Native numbers/dates, currency formats, frozen headers, auto-filters, formulas with cached values, conditional formatting for exceeded budgets and overdue payments. **PDF:** a print-ready report opened in the browser's print dialog — choose *Save as PDF* (the browser, not the app, produces the file).
 
 ## Deployment
-Upload this folder's contents to any static host. GitHub Pages: see INSTALL-ON-PHONE.md. Paths are relative, so it works under `https://user.github.io/repo/`. Bump `VERSION` in `sw.js` when you change files so installed copies refresh.
+Upload this folder's contents to any static host. GitHub Pages: see INSTALL-ON-PHONE.md. Paths are relative, so it works under `https://user.github.io/repo/`. Bump `VERSION` in `sw.js` when you change files so installed copies refresh (the service worker revalidates every file with the server, because GitHub Pages otherwise lets browsers reuse old files for ~10 minutes). *App Settings → Check for updates* forces a refresh and shows the running version.
 
 ## Assumptions and limitations
 * Data is per device and per browser profile; use backup/restore to move or protect it. Browsers can evict storage under extreme pressure; the app asks for persistent storage, and backups remain the real safeguard.

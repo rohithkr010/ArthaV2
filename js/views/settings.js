@@ -60,6 +60,7 @@ export async function render(root) {
     section('Your data & backup',
       h('div', { class: 'alert warn' }, 'Your data lives only on this device (inside this browser\u2019s storage). Clearing site data, uninstalling the browser or losing the phone deletes it, so export a backup regularly and keep it somewhere safe. A backup file is not encrypted.'),
       h('div', { class: 'row wrap' }, h('button', { class: 'btn', onclick: exportBackup }, '\u2B07 Export backup'), h('button', { class: 'btn', onclick: restoreBackup }, '\u2B06 Restore from backup'), h('button', { class: 'btn danger', onclick: eraseAll }, 'Delete all data'))),
+    section('App version', versionLine(), h('button', { class: 'btn', onclick: checkForUpdates }, '\u21BB Check for updates')),
     section('App', install, h('button', { class: 'btn danger', onclick: async () => { await post('/auth/logout'); location.reload(); } }, 'Sign out')));
 }
 
@@ -96,4 +97,20 @@ function backupFolderSection(section) {
   };
   draw();
   return section('Backup folder & daily backup', status, actions);
+}
+// ---------- app version / updates ----------
+function versionLine() {
+  const el = h('div', { class: 'small muted' }, 'Version: checking\u2026');
+  (async () => { try { const k = (await caches.keys()).filter((x) => x.startsWith('artha-')).sort().pop(); el.textContent = 'Version: ' + (k || 'not installed offline yet'); } catch { el.textContent = 'Version: unknown'; } })();
+  return el;
+}
+/** Fetches the newest files from the server and restarts the app on them. Your data is not touched. */
+async function checkForUpdates() {
+  if (!navigator.onLine) return toast('You are offline. Connect to the internet to check for updates.', 'err');
+  toast('Checking for a new version\u2026');
+  try {
+    const reg = await navigator.serviceWorker?.getRegistration(); await reg?.update();
+    for (const k of await caches.keys()) await caches.delete(k);
+  } catch { /* offline: nothing to update */ }
+  location.reload();
 }

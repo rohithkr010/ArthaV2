@@ -104,7 +104,13 @@ async function route() {
 }
 
 // ---------- PWA ----------
-if ('serviceWorker' in navigator && location.protocol !== 'file:') addEventListener('load', () => navigator.serviceWorker.register('./sw.js').catch(() => {}));
+if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+  const hadController = !!navigator.serviceWorker.controller;
+  let reloaded = false;
+  // a new version took over: reload once so the screens run the new code (your data is untouched)
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadController && !reloaded) { reloaded = true; location.reload(); } });
+  addEventListener('load', () => navigator.serviceWorker.register('./sw.js').then((reg) => reg.update()).catch(() => {}));
+}
 let deferredInstall = null;
 addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); deferredInstall = e; window.arthaInstall = async () => { deferredInstall.prompt(); await deferredInstall.userChoice; deferredInstall = null; window.arthaInstall = null; }; dispatchEvent(new Event('artha-install')); });
 matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', () => state.meta && applyTheme(state.meta.settings.theme));
