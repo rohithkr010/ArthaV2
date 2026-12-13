@@ -103,7 +103,7 @@ async function route() {
     if (token !== renderToken) return;
     const host = h('div', { class: 'stack lg' }); view.replaceChildren(host);
     cleanup = (await mod.render(host, { reload: route, navigate: (p) => { location.hash = p; } })) || null;
-  } catch (e) { if (token === renderToken && !e.handled) view.replaceChildren(h('div', { class: 'empty' }, h('span', { class: 'ico' }, '⚠️'), h('div', null, e.message), h('button', { class: 'btn', style: { marginTop: '10px' }, onclick: route }, 'Try again'))); }
+  } catch (e) { if (window.arthaLoadFailed?.(e)) return; if (token === renderToken && !e.handled) view.replaceChildren(h('div', { class: 'empty' }, h('span', { class: 'ico' }, '⚠️'), h('div', null, e.message), h('button', { class: 'btn', style: { marginTop: '10px' }, onclick: route }, 'Try again'))); }
 }
 
 // ---------- PWA ----------
@@ -118,7 +118,7 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
       h('button', { class: 'btn sm primary', onclick: () => worker.postMessage({ type: 'SKIP_WAITING' }) }, 'Update now'), h('button', { class: 'btn sm ghost', 'aria-label': 'Later', onclick: () => bar.remove() }, '\u2715'));
     document.body.append(bar);
   };
-  addEventListener('load', () => navigator.serviceWorker.register('./sw.js').then((reg) => {
+  addEventListener('load', () => navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).then((reg) => {
     if (reg.waiting && navigator.serviceWorker.controller) offerUpdate(reg.waiting);
     reg.addEventListener('updatefound', () => { const w = reg.installing; w?.addEventListener('statechange', () => { if (w.state === 'installed' && navigator.serviceWorker.controller) offerUpdate(w); }); });
     return reg.update();
@@ -128,4 +128,4 @@ let deferredInstall = null;
 addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); deferredInstall = e; window.arthaInstall = async () => { deferredInstall.prompt(); await deferredInstall.userChoice; deferredInstall = null; window.arthaInstall = null; }; dispatchEvent(new Event('artha-install')); });
 matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', () => state.meta && applyTheme(state.meta.settings.theme));
 
-init({ demo: new URLSearchParams(location.search).has('demo') }).then(boot).catch((e) => root.replaceChildren(h('div', { class: 'auth' }, h('div', { class: 'box' }, h('h1', null, 'Cannot start Artha'), h('p', { class: 'muted' }, e.message || String(e)), h('button', { class: 'btn primary', onclick: () => location.reload() }, 'Retry')))));
+init({ demo: new URLSearchParams(location.search).has('demo') }).then(boot).then(() => { window.__arthaBooted = true; }).catch((e) => window.arthaLoadFailed?.(e) || root.replaceChildren(h('div', { class: 'auth' }, h('div', { class: 'box' }, h('h1', null, 'Cannot start Artha'), h('p', { class: 'muted' }, e.message || String(e)), h('button', { class: 'btn primary', onclick: () => location.reload() }, 'Retry')))));

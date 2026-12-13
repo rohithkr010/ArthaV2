@@ -65,7 +65,7 @@ export async function render(root) {
     section('Your data & backup',
       h('div', { class: 'alert warn' }, 'Your data lives only on this device (inside this browser\u2019s storage). Clearing site data, uninstalling the browser or losing the phone deletes it, so export a backup regularly and keep it somewhere safe. A backup file is not encrypted.'),
       h('div', { class: 'row wrap' }, h('button', { class: 'btn ghost', onclick: openAuditLog }, '\uD83D\uDD52 Audit history'), h('button', { class: 'btn', onclick: exportBackup }, '\u2B07 Export backup'), h('button', { class: 'btn', onclick: restoreBackup }, '\u2B06 Restore from backup'), h('button', { class: 'btn danger', onclick: eraseAll }, 'Delete all data'))),
-    section('App version', versionLine(), h('button', { class: 'btn', onclick: checkForUpdates }, '\u21BB Check for updates')),
+    section('App version', versionLine(), h('div', { class: 'row wrap' }, h('button', { class: 'btn', onclick: checkForUpdates }, '\u21BB Check for updates'), h('button', { class: 'btn ghost', onclick: repairApp }, '\uD83D\uDEE0 Repair app files')), h('div', { class: 'small muted' }, 'If a screen ever fails to load, Repair re-downloads the app files. Your data is not touched.')),
     section('App', install, h('button', { class: 'btn danger', onclick: async () => { await post('/auth/logout'); location.reload(); } }, 'Sign out')));
 }
 
@@ -107,20 +107,24 @@ function backupFolderSection(section) {
 // ---------- app version / updates ----------
 function versionLine() {
   const el = h('div', { class: 'small muted' }, 'Version: checking\u2026');
-  (async () => { try { const k = (await caches.keys()).filter((x) => x.startsWith('artha-')).sort().pop(); el.textContent = 'Version: ' + (k || 'not installed offline yet'); } catch { el.textContent = 'Version: unknown'; } })();
+  (async () => { try { const k = (await caches.keys()).filter((x) => x.startsWith('artha-v')).sort((x, y) => parseInt(x.slice(7), 10) - parseInt(y.slice(7), 10)).pop(); el.textContent = 'Version: ' + (k ? k.split('@')[0] : 'not installed offline yet'); } catch { el.textContent = 'Version: unknown'; } })();
   return el;
 }
-/** Fetches the newest files from the server and restarts the app on them. Your data is not touched. */
+/** Looks for a newer release. A new one installs in the background and is applied with one tap; your data is never touched. */
 async function checkForUpdates() {
   if (!navigator.onLine) return toast('You are offline. Connect to the internet to check for updates.', 'err');
   toast('Checking for a new version\u2026');
   try {
-    const reg = await navigator.serviceWorker?.getRegistration(); await reg?.update();
-    for (const k of await caches.keys()) await caches.delete(k);
-  } catch { /* offline: nothing to update */ }
-  location.reload();
+    const reg = await navigator.serviceWorker?.getRegistration();
+    if (!reg) return window.arthaRepair ? window.arthaRepair('no service worker') : location.reload();
+    await reg.update();
+    const worker = reg.waiting || await new Promise((res) => { const w = reg.installing; if (!w) return res(null); w.addEventListener('statechange', () => { if (w.state === 'installed') res(reg.waiting); else if (w.state === 'redundant') res(null); }); });
+    if (worker) { toast('Installing the new version\u2026', 'ok'); worker.postMessage({ type: 'SKIP_WAITING' }); return; }   // the page reloads itself when the new worker takes over
+    toast('You already have the latest version.', 'ok');
+  } catch { toast('Could not check for updates right now.', 'err'); }
 }
-function backupPassphraseSheet(has, done) {
+/** Re-downloads every app file and restarts. Use it if a screen fails to load. Does not touch your data. */
+function repairApp() { if (window.arthaRepair) window.arthaRepair('manual'); else location.reload(); }function backupPassphraseSheet(has, done) {
   sheet('Backup passphrase', (close) => {
     const p1 = h('input', { type: 'password', autocomplete: 'new-password', placeholder: 'At least 8 characters' }), p2 = h('input', { type: 'password', autocomplete: 'new-password', placeholder: 'Repeat passphrase' }), msg = h('div', { class: 'alert err hidden', role: 'alert' });
     return h('div', { class: 'stack' }, h('div', { class: 'alert warn' }, 'With a passphrase set, every backup file (manual, shared and the daily folder backup) is encrypted with AES-256-GCM. Artha does not keep the passphrase: restoring on another device needs it, and a forgotten passphrase cannot be recovered.'),

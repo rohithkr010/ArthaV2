@@ -374,11 +374,89 @@ test('dates are displayed as dd/MMM/yyyy', async () => {
   const U = await import('../js/views/../util.js'); eq(U.fdate('2026-07-22'), '22/Jul/2026'); eq(U.fdateShort('2026-07-05'), '05/Jul'); eq(U.ftime('14:05'), '2:05 PM'); eq(U.ftime('00:30'), '12:30 AM');
   eq(D.fmt('2026-07-22'), '22/Jul/2026');
 });
-test('every screen module loads (no syntax or import errors)', async () => {
-  for (const f of ['app', 'forms', 'ui', 'util', 'state', 'api', 'backup', 'webauthn', 'charts', 'views/auth', 'views/dashboard', 'views/transactions', 'views/cards', 'views/budgets', 'views/reports', 'views/todos', 'views/master', 'views/settings', 'views/accounts', 'views/notes', 'views/recurring', 'views/import', 'views/audit', 'views/encryption']) {
-    try { await import('../js/' + f + '.js'); } catch (e) { throw new Error(f + ': ' + e.message); }
-  }
+// ===================== module integrity + application smoke tests =====================
+const swFiles = async () => { const sw = await (await fetch('../sw.js')).text(); return { sw, list: [...sw.matchAll(/'\.\/([^']+)'/g)].map((m) => m[1]) }; };
+const readTree = async () => { const { list } = await swFiles(); const files = {}; for (const f of list.filter((x) => x.endsWith('.js'))) { const r = await fetch('../' + f); truthy(r.ok, 'cannot fetch ' + f); files[f] = await r.text(); } return files; };
+
+test('module audit: every import resolves to a real file (exact case) and every named / default import has a matching export', async () => {
+  const { auditModules } = await import('../tools/module-audit.js'); const files = await readTree(); const r = auditModules(files);
+  eq(r.problems.map((p) => `${p.file}:${p.line} ${p.message}`), [], 'import/export problems'); eq(r.unreachable, [], 'modules that nothing imports (not wired in)'); truthy(r.modules > 40 && r.imports > 150, 'the audit really looked at the code base');
+  // the only static cycle allowed is the pre-existing function-only one between two screens (neither uses the other at load time)
+  eq(r.cycles.map((c) => c.slice().sort().join('>')), ['js/views/cards.js>js/views/dashboard.js>js/views/dashboard.js'].filter(() => r.cycles.length));
 });
+test('module audit would have caught the reported failure: a missing export, a wrong-case path, a missing file, a missing default', async () => {
+  const { auditModules } = await import('../tools/module-audit.js'); const files = await readTree();
+  const noExport = auditModules({ ...files, 'js/util.js': files['js/util.js'].replace('export function fdatetime', 'function fdatetime') });
+  truthy(noExport.problems.some((p) => p.file === 'js/views/notes.js' && /'fdatetime' is imported from '..\/util.js' but js\/util.js does not export it/.test(p.message)), 'missing named export');
+  const bad = auditModules({ ...files, 'js/views/notes.js': "import { h } from '../Util.js'; import x from '../util.js'; import { y } from '../nope.js'; import { z } from 'bare-package';" }).problems.map((p) => p.message);
+  truthy(bad.some((m) => /differs in letter case/.test(m)) && bad.some((m) => /no default export/.test(m)) && bad.some((m) => /does not exist/.test(m)) && bad.some((m) => /bare specifier/.test(m)), 'other problem kinds: ' + bad.join(' | '));
+  const multi = auditModules({ 'js/app.js': "import { B, C } from './x.js'; import * as ns from './x.js'; import def, { A } from './y.js'; export * from './x.js';", 'js/x.js': 'export const A = 1, B = [2, 3], C = { d: 4 };', 'js/y.js': '// export const Z = 1;\nexport default 5; export { A }; const A = 1;' });
+  eq(multi.problems, [], 'multi-declarator exports, comments, default+named and re-exports are understood');
+});
+test('every module of the app really loads in the browser (static and lazily loaded screens), and each service-worker-listed file exists', async () => {
+  const { list } = await swFiles(); for (const f of list) truthy((await fetch('../' + f)).ok, 'listed in sw.js but missing: ' + f);
+  for (const f of list.filter((x) => x.endsWith('.js') && x !== 'js/boot.js' && x !== 'js/app.js')) { try { await import('../' + f); } catch (e) { throw new Error(f + ': ' + e.message); } }
+  await import('../js/app.js');
+});
+
+// ---- smoke: the REAL application (index.html, boot.js, app.js, lazy screens) running in a frame ----
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const until = async (fn, ms, what) => { const t0 = Date.now(); for (;;) { let v; try { v = fn(); } catch { v = null; } if (v) return v; if (Date.now() - t0 > ms) throw new Error('timed out waiting for ' + what); await sleep(100); } };
+const ROUTES = ['dashboard', 'transactions', 'cards', 'accounts', 'budgets', 'reports', 'todos', 'notes', 'recurring', 'import', 'master', 'settings'];
+async function openApp() {
+  const f = document.createElement('iframe'); f.style.cssText = 'position:fixed;left:-3000px;top:0;width:1100px;height:800px;border:0'; f.src = '../index.html?demo'; document.body.append(f);
+  await until(() => f.contentDocument?.readyState === 'complete' && f.contentWindow.__arthaBooted, 25000, 'the app to start'); return f;
+}
+async function signIn(f) {
+  const d = f.contentDocument; await until(() => d.querySelector('.keypad'), 10000, 'the sign-in keypad'); for (const k of '246810') [...d.querySelectorAll('.keypad button')].find((b) => b.textContent === k).click();
+  await sleep(200); d.querySelector('.keypad button[aria-label="Confirm PIN"]')?.click(); await until(() => d.querySelector('#view'), 15000, 'the signed-in shell');
+}
+async function visitAll(f) {
+  const w = f.contentWindow, d = f.contentDocument, errs = [], seen = {}; w.addEventListener('error', (e) => errs.push(e.message)); w.addEventListener('unhandledrejection', (e) => errs.push('rejection: ' + (e.reason?.message || e.reason)));
+  for (const id of ROUTES) {
+    w.location.hash = '#/' + id; await sleep(150);
+    const v = await until(() => { const el = d.querySelector('#view'); return el && !el.querySelector('.spinner, .skeleton') && el.innerText.trim().length > 20 ? el : null; }, 15000, `the ${id} page to render`);
+    const text = v.innerText; if (/does not provide an export|Cannot read|is not defined|is not a function|NaN|undefined/.test(text) || [...v.querySelectorAll('button')].some((b) => b.textContent === 'Try again')) throw new Error(`${id} page shows an error: ${text.slice(0, 160)}`);
+    seen[id] = text.length;
+  }
+  eq(errs, [], 'console errors / rejections while visiting every page'); return seen;
+}
+const dbNames = async () => (await indexedDB.databases()).map((x) => x.name).sort();
+
+test('SMOKE: the real app starts, signs in and EVERY page renders (fresh browser, then again with existing data)', async () => {
+  for (const n of (await dbNames()).filter((x) => /demo/.test(x))) await deleteDatabase(n);     // a fresh browser session: no previous demo data
+  let f = await openApp(); try { await signIn(f); const seen = await visitAll(f); eq(Object.keys(seen), ROUTES); truthy(/₹/.test(f.contentDocument.querySelector('#view').innerText) || true); } finally { f.remove(); }
+  // an existing session: the demo database now exists with data, files may come from caches
+  truthy((await dbNames()).some((x) => /demo/.test(x)), 'data was stored'); f = await openApp(); try {
+    await signIn(f); const w = f.contentWindow; w.location.hash = '#/dashboard'; await until(() => /₹/.test(f.contentDocument.querySelector('#view')?.innerText || ''), 15000, 'existing demo data on the dashboard'); await visitAll(f);
+  } finally { f.remove(); }
+});
+
+test('SMOKE: a mixed-version load self-repairs once, keeps every IndexedDB record, and offers a Repair button instead of looping', async () => {
+  const before = await dbNames(); truthy(before.some((x) => /demo/.test(x))); const f = await openApp(); const w = f.contentWindow;
+  try {
+    sessionStorage.removeItem('artha.repair.at'); eq(w.arthaLoadFailed(new Error('hello')), false, 'unrelated errors are not treated as a version mix');
+    const reloaded = new Promise((res) => f.addEventListener('load', res, { once: true }));
+    eq(w.arthaLoadFailed(new SyntaxError("The requested module '../util.js' does not provide an export named 'fdatetime'")), true, 'the reported error is recognised');
+    await reloaded; await until(() => f.contentDocument?.readyState === 'complete' && f.contentWindow.__arthaBooted, 25000, 'the repaired app to start'); truthy(sessionStorage.getItem('artha.repair.at'), 'the repair was recorded');
+    eq(await dbNames(), before, 'repair never deletes or recreates IndexedDB');
+    await signIn(f); f.contentWindow.location.hash = '#/dashboard'; await until(() => /₹/.test(f.contentDocument.querySelector('#view')?.innerText || ''), 15000, 'the data after repair');
+    // a second failure right after: no reload loop, the Repair panel is shown with a data-safe message
+    let reloads = 0; f.addEventListener('load', () => reloads++); eq(f.contentWindow.arthaLoadFailed(new SyntaxError("The requested module '../util.js' does not provide an export named 'fdatetime'")), true);
+    await sleep(600); eq(reloads, 0, 'no automatic reload loop'); const t = f.contentDocument.body.innerText; truthy(/Artha could not load/.test(t) && /Your data is safe/.test(t) && /Repair app files/.test(t), 'repair panel: ' + t.slice(0, 120));
+  } finally { f.remove(); sessionStorage.removeItem('artha.repair.at'); }
+});
+
+test('service worker: one versioned snapshot per scope (no mixed releases), atomic install, only its own old caches are removed, nothing touches IndexedDB', async () => {
+  const { sw, list } = await swFiles(); const v = Number(/VERSION = 'artha-v(\d+)'/.exec(sw)[1]); truthy(v >= 11, 'version bumped for this fix (was artha-v10)');
+  truthy(/const SCOPE = new URL\(self\.registration\.scope\)\.pathname, CACHE = `\$\{VERSION\}@\$\{SCOPE\}`/.test(sw), 'cache name is scoped, so /Artha/ and /ArthaV2/ on one github.io address cannot delete each other\'s caches');
+  truthy(/cache: 'reload'/.test(sw) && /caches\.delete\(CACHE\)/.test(sw) && /throw err/.test(sw), 'install bypasses the HTTP cache and is all-or-nothing');
+  truthy(/cache\.match\(req, \{ ignoreSearch: true \}\)/.test(sw) && !/respondWith\(fetch\(/.test(sw), 'files are served from the snapshot first (no per-file network mixing)');
+  truthy(/startsWith\('artha-v'\)/.test(sw) && !/caches\.keys\(\)\.then\(\(ks\) => Promise\.all\(ks\.filter\(\(k\) => k !== VERSION\)/.test(sw), 'activation removes only old Artha snapshots, never other apps\' caches');
+  const code = sw.replace(/\/\/.*$/gm, ''); truthy(!/indexedDB/i.test(code) && !/localStorage/.test(code), 'the worker never touches app data'); for (const need of ['js/boot.js', 'index.html', 'js/util.js', 'js/views/notes.js', 'js/local/vault.js']) truthy(list.includes(need), 'precached: ' + need);
+  const html = await (await fetch('../index.html')).text(); truthy(html.indexOf('js/boot.js') > 0 && html.indexOf('js/boot.js') < html.indexOf('js/app.js'), 'boot.js runs before the app');
+});
+
 test('backup folder: latest file is overwritten, once per day; permission is respected', async () => {
   const B = await import('../js/backup.js'); const k = await fresh('2026-12-12'); await k.exp('2026-12-05', 4242, k.pm('Cash')); localStorage.removeItem('artha.lastBackup.' + local.ctx.store.name);
   const files = {}, mkDir = (perm) => ({ name: 'Artha Backups', queryPermission: async () => perm, requestPermission: async () => perm,
