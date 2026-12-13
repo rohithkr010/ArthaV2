@@ -7,6 +7,8 @@ import { init } from './local/app.js';
 import { dailyAutoBackup } from './backup.js';
 import { maybePromptEncryption } from './views/encryption.js';
 import { openTxnForm, openRefundForm, pickStatementToPay } from './forms.js';
+import { cardForm } from './views/master.js';
+import { openAccountForm } from './views/accountpanel.js';
 
 const NAV = [
   { id: 'dashboard', label: 'Dashboard', icon: '🏠' }, { id: 'transactions', label: 'Transactions', icon: '🧾' }, { id: 'cards', label: 'Credit Cards', icon: '💳' },
@@ -77,7 +79,7 @@ function mountShell() {
   const main = h('main', { class: 'main', id: 'view', tabindex: -1 });
   const top = h('header', { class: 'topbar' }, h('a', { class: 'topbrand', href: '#/dashboard', 'aria-label': 'Artha \u2013 go to the dashboard' }, h('span', { class: 'lg' }, '\u20B9'), 'Artha'), h('span', { class: 'title', id: 'ttl' }, ''), status?.demo ? h('a', { class: 'chip due', href: location.pathname, title: 'Leave the demo', style: { textDecoration: 'none' } }, 'DEMO DATA · exit') : null,
     h('button', { class: 'btn ghost sm', 'aria-label': 'Lock app', onclick: lockNow }, '🔒'));
-  const fab = h('button', { class: 'fab', 'aria-label': 'Add income or expense', onclick: () => openTxnForm({ onSaved: () => route() }) }, '+');
+  const fab = h('button', { class: 'fab', type: 'button', 'aria-label': 'Add income or expense' }, '+');   // its icon, label and action are set per page by applyFab()
   root.replaceChildren(h('div', { class: 'shell' }, side, h('div', null, top, main)), bottom, fab);
   addEventListener('hashchange', route); route();
 }
@@ -85,6 +87,20 @@ function mountShell() {
 function openMore() {
   sheet('More', (close) => h('div', { class: 'list' }, NAV.filter((n) => MORE.includes(n.id)).map((n) =>
     h('a', { class: 'item', href: '#/' + n.id, style: { textDecoration: 'none', color: 'inherit' }, onclick: close }, h('span', { class: 'avatar' }, n.icon), h('span', { class: 'grow t' }, n.label)))));
+}
+
+// The floating button follows the page: it always does the one thing that makes sense there.
+const FAB = {
+  txn: { icon: '+', label: 'Add income or expense', run: () => openTxnForm({ onSaved: () => route() }) },
+  cards: { icon: '\uD83D\uDCB3', badge: '+', label: 'Add credit card', run: () => cardForm(null, async () => { await loadMeta(); route(); }) },
+  accounts: { icon: '\uD83C\uDFE6', badge: '+', label: 'Add account', run: () => openAccountForm({ onSaved: () => route() }) },
+};
+const FAB_HIDDEN = ['master', 'settings', 'todos', 'notes', 'recurring', 'import'];
+function applyFab(pageId) {
+  const fab = document.querySelector('.fab'), kind = FAB[pageId] ? pageId : 'txn', c = FAB[kind];
+  fab.replaceChildren(h('span', { class: 'fab-ico', 'aria-hidden': 'true' }, c.icon), c.badge ? h('span', { class: 'fab-badge', 'aria-hidden': 'true' }, c.badge) : null);
+  fab.setAttribute('aria-label', c.label); fab.title = c.label; fab.dataset.action = kind; fab.onclick = c.run;
+  fab.classList.toggle('hidden', FAB_HIDDEN.includes(pageId));
 }
 
 async function route() {
@@ -95,7 +111,7 @@ async function route() {
   document.getElementById('ttl').textContent = def.label;
   document.title = `${def.label} · Artha`;
   document.querySelectorAll('[data-nav]').forEach((a) => a.classList.toggle('on', a.dataset.nav === def.id || (a.dataset.nav === 'more' && MORE.includes(def.id))));
-  document.querySelector('.fab').classList.toggle('hidden', ['master', 'settings', 'todos', 'notes', 'recurring', 'accounts', 'import'].includes(def.id));
+  applyFab(def.id);
   const view = document.getElementById('view'); const token = ++renderToken;
   cleanup?.(); cleanup = null; view.replaceChildren(spinner());
   try {

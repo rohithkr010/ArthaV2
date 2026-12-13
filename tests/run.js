@@ -618,7 +618,7 @@ test('dialogs: nothing paints over the scrolling form of ANY dialog (tooltip, up
       'Add income / expense': () => forms.openTxnForm({}), 'Add income': async () => { forms.openTxnForm({}); await sleep(250); u.btn('+ Income', u.sheet()).click(); }, 'Transfer': () => forms.openTxnForm({ type: 'transfer' }),
       'Edit transaction': () => forms.openTxnForm({ txn: exp }), 'Transaction detail': () => forms.openTxnDetail(exp.id), 'Refund': () => forms.openRefundForm({ expenseId: exp.id }), 'Record card payment': () => forms.pickStatementToPay(),
       'Note': () => notes.openNoteForm({}), 'Recurring': () => rec.openRecurringForm({}),
-      'Account details': async () => { const st = m.state.state, a = (await m.api.get('/accounts?month=' + st.month)).rows.find((x) => x.type === 'bank' || x.type === 'cash'); return m.acct.openAccountDetails(a.id, { month: st.month }); }, 'Unassigned details': () => m.acct.openUnassignedDetails({}),
+      'Account details': async () => { const st = m.state.state, a = (await m.api.get('/accounts?month=' + st.month)).rows.find((x) => x.type === 'bank' || x.type === 'cash'); return m.acct.openAccountDetails(a.id, { month: st.month }); }, 'Unassigned details': () => m.acct.openUnassignedDetails({}), 'Summary: expenses': () => m.sumd.openSummaryDetail('expenses', { month: m.state.state.month }), 'Summary: card dues': () => m.sumd.openSummaryDetail('currentDues', { month: m.state.state.month }),
     };
     const viaPage = { 'Category (Master)': ['master', '+ Category'], 'Budget': ['budgets', '+ New budget'] };
     const sizes = [['phone', 375, 812], ['small phone', 360, 640], ['desktop', 1100, 800]], themes = ['dark', 'light'];
@@ -638,7 +638,7 @@ test('dialogs: nothing paints over the scrolling form of ANY dialog (tooltip, up
       for (const [name, open] of Object.entries(openers)) { try { await runOne(name, open); } catch (e) { throw new Error(`[${sizeName}/${theme}] ${name}: ${e.message}`); } }
       for (const [name, [route, label]] of Object.entries(viaPage)) { try { await runOne(name, async () => { w.location.hash = '#/' + route; await sleep(1100); u.btn(label, d.querySelector('#view')).click(); }); } catch (e) { throw new Error(`[${sizeName}/${theme}] ${name}: ${e.message}`); } }
     }
-    truthy(dialogs >= 3 * 2 * 13, 'every dialog was scanned at every size and theme (' + dialogs + ')'); eq(u.errs, []);
+    truthy(dialogs >= 3 * 2 * 15, 'every dialog was scanned at every size and theme (' + dialogs + ')'); eq(u.errs, []);
   } finally { f.remove(); }
 });
 
@@ -835,6 +835,154 @@ test('DASHBOARD: the account dialog follows the selected month, and the dialog l
     const sh = u.d.querySelector('.sheet'); const focusables = [...sh.querySelectorAll('button')]; focusables.at(-1).focus(); pressKey(u, 'Tab'); truthy(sh.contains(u.d.activeElement), 'Tab from the last control stays in the dialog'); pressKey(u, 'Tab', { shiftKey: true }); truthy(sh.contains(u.d.activeElement), 'Shift+Tab stays in the dialog');
     for (const [w, h, theme] of [[375, 812, 'dark'], [375, 812, 'light'], [1100, 800, 'light']]) { f.style.width = w + 'px'; f.style.height = h + 'px'; u.d.documentElement.dataset.theme = theme; await sleep(200); await until(() => getComputedStyle(u.d.querySelector('.sheet')).transform === 'none', 8000, 'the slide-in to finish'); const r = u.d.querySelector('.sheet').getBoundingClientRect(); truthy(r.left >= 0 && r.right <= w + 1 && r.bottom <= h + 1, `fits at ${w}x${h} ${theme} (sheet ${Math.round(r.left)},${Math.round(r.top)} - ${Math.round(r.right)},${Math.round(r.bottom)})`); truthy(u.d.documentElement.scrollWidth <= w, 'no sideways scroll'); }
     pressKey(u, 'Escape'); await until(() => !u.d.querySelector('.overlay'), 4000, 'closed'); eq(u.errs, []);
+  } finally { f.remove(); }
+});
+
+// ===================== v14: summary-card details, page-aware add buttons, notes arrow, reports layout =====================
+const METRICS = [['Opening Balance', 'opening'], ['Total Income & Credits', 'income'], ['Total Expenses', 'expenses'], ['Total Refunds', 'refunds'], ['Direct Expenses', 'direct'], ['Monthly Budget', 'budget'],
+  ['Remaining Budget', 'remaining'], ['Actual Cash Balance', 'cash'], ['Current Month Card Dues', 'currentDues'], ['Next Month Card Dues', 'nextDues'], ['Current Available Balance', 'available'], ['Estimated Future Balance', 'future']];
+const addMonthKey = (m, n) => { const [y, mo] = m.split('-').map(Number); const d = new Date(y, mo - 1 + n, 1); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`; };
+
+test('DETAILS (engine): every summary card\'s popup data adds up to exactly the card total, for several months of rich data, with the right inclusions and exclusions', async () => {
+  const name = `artha-test-${Date.now()}-detail`; created.push(name); await local.init({ demo: true, dbName: name }); const H = local.handle; await H('POST', '/auth/login', { username: 'demo', pin: '246810' }); const today = local.ctx.clock.today(); const month0 = today.slice(0, 7);
+  const snap = new Snapshot(local.ctx.store.data);
+  for (const month of [month0, addMonthKey(month0, -1), addMonthKey(month0, -2), addMonthKey(month0, -3), addMonthKey(month0, 1)]) {
+    const d = await H('GET', '/dashboard/details?month=' + month), dash = await H('GET', '/dashboard?month=' + month), s = dash.summary; const at = (m) => `${month}: ${m}`;
+    eq(d.opening.totalPaise, s.openingBalance, at('opening')); eq(d.income.totalPaise, s.income, at('income')); eq(d.expenses.totalPaise, s.grossExpenses, at('expenses')); eq(d.refunds.totalPaise, s.refunds, at('refunds')); eq(d.direct.totalPaise, s.directExpenses, at('direct'));
+    eq(d.budget.budgetedPaise, s.budgetedAmount, at('budget')); eq(d.remaining.remainingPaise, s.remainingBudget, at('remaining budget')); eq(d.cash.totalPaise, s.actualCashBalance, at('cash')); eq(d.cash.totalPaise, dash.balance.actualCashPaise, at('cash = balance'));
+    eq(d.currentDues.totalPaise, s.currentMonthDues, at('current dues')); eq(d.nextDues.totalPaise, s.nextMonthDues, at('next dues')); eq(d.available.totalPaise, s.currentAvailable, at('available')); eq(d.future.totalPaise, s.estimatedFuture, at('future'));
+    for (const key of ['opening', 'income', 'expenses', 'refunds', 'direct', 'budget', 'cash', 'currentDues', 'nextDues', 'available', 'future']) eq([key, d[key].matches], [key, true], at('rows add up to the card total'));
+    // the same records the books hold: nothing duplicated, nothing invented, nothing missing
+    const inMonth = snap.txns.filter((t) => t.date.startsWith(month)), sum = (a, f) => a.reduce((x, y) => x + f(y), 0);
+    const exp = inMonth.filter((t) => t.type === 'expense'), inc = inMonth.filter((t) => t.type === 'income'), ref = inMonth.filter((t) => t.type === 'refund' && snap.txById.has(t.linkedTxnId));
+    eq([d.expenses.count, sum(exp, (t) => t.amountPaise)], [exp.length, s.grossExpenses], at('expenses = every expense txn, transfers and card payments excluded'));
+    eq([d.income.rows.length, d.income.rows.map((r) => r.id).sort()], [inc.length, inc.map((t) => t.id).sort()], at('income = the income txns only (no refunds, transfers or openings)'));
+    eq(d.refunds.rows.map((r) => r.id).sort(), ref.map((t) => t.id).sort(), at('refund rows'));
+    eq(d.direct.rows.map((r) => r.id).sort(), exp.filter((t) => !snap.isCardTxn(t)).map((t) => t.id).sort(), at('direct = expenses funded by a bank / cash account; a UPI or Tap & Pay payment follows its funding source'));
+    const ids = d.expenses.categories.flatMap((c) => c.subs.flatMap((x) => x.rows.map((r) => r.id))); eq([ids.length, new Set(ids).size], [exp.length, exp.length], at('each expense appears exactly once in the category tree'));
+    eq(d.expenses.categories.reduce((x, c) => x + c.totalPaise, 0), d.expenses.totalPaise, at('category totals add to the total')); for (const c of d.expenses.categories) eq(c.subs.reduce((x, y) => x + y.totalPaise, 0), c.totalPaise, at('sub-categories add to their category'));
+    eq(d.available.actualCashPaise - d.available.reservedPaise, d.available.totalPaise, at('available = actual cash - reserved')); eq(d.future.currentAvailablePaise - d.future.reservedPaise, d.future.totalPaise, at('future = available - next month'));
+    eq(d.nextDues.confirmedPaise + d.nextDues.estimatedPaise, d.nextDues.totalPaise, at('confirmed + estimated, each purchase once')); eq(d.currentDues.rows.every((r) => r.dueDate.startsWith(month)) && d.nextDues.rows.every((r) => r.dueDate.startsWith(addMonthKey(month, 1))), true, at('obligations grouped by their real due month'));
+    truthy(d.currentDues.overdue.every((r) => r.dueDate < month + '-01'), at('overdue are earlier-month obligations shown separately'));
+    if (d.budget.configured) { const cats = d.budget.categories.reduce((x, l) => x + l.budgetPaise, 0); truthy(d.budget.overall == null || d.budget.overall.budgetPaise === s.budgetedAmount, at('the monthly budget is the overall figure, not overall + categories (' + cats + ')')); }
+  }
+  const dd = await H('GET', '/dashboard/details?month=' + month0), dp = await H('GET', '/dashboard/details?month=' + addMonthKey(month0, -1)); truthy(dd.opening.totalPaise !== dp.opening.totalPaise || dd.income.totalPaise !== dp.income.totalPaise || dd.expenses.totalPaise !== dp.expenses.totalPaise, 'changing the month changes the popup data');
+});
+
+test('DETAILS (engine): the opening popup lists openings only; cash lists balances with the calculation; empty months give clean empty sections', async () => {
+  const k = await openingKit(); const ids = await k.setAccts({ 'Canara Savings': 3000, Cash: 1000, 'ICICI Salary Account': 65000, 'SBI Savings': 5000 });
+  const d = await k.get('/dashboard/details?month=2026-12'); eq(d.opening.accounts.map((a) => [a.name, a.openingPaise]).sort(), [['Canara Savings', rs(3000)], ['Cash', rs(1000)], ['ICICI Salary Account', rs(65000)], ['SBI Savings', rs(5000)]], 'the specification\'s example'); eq([d.opening.totalPaise, d.opening.unassignedPaise], [rs(74000), 0]);
+  eq(d.opening.accounts.every((a) => Object.keys(a).sort().join() === 'bank,id,name,openingPaise,type'), true, 'opening balances only: no balances, income, expenses or transfers');
+  await local.ctx.store.mutate((x) => { x.opening = { ...x.opening, legacyPaise: rs(250) }; }); const d2 = await k.get('/dashboard/details?month=2026-12'); eq([d2.opening.unassignedPaise, d2.opening.totalPaise], [rs(250), rs(74250)], 'genuine unassigned opening shown separately and included in the total');
+  const e = await k.get('/dashboard/details?month=2020-01'); eq([e.income.rows, e.refunds.rows, e.direct.rows, e.expenses.categories, e.budget.configured, e.currentDues.rows, e.nextDues.rows, e.expenses.totalPaise, e.cash.totalPaise], [[], [], [], [], false, [], [], 0, 0], 'a month with no records');
+  for (const key of ['opening', 'income', 'expenses', 'refunds', 'direct', 'budget', 'cash', 'currentDues', 'nextDues', 'available', 'future']) eq(e[key].matches, true, 'empty ' + key);
+});
+
+test('REPORT filters (engine): exports keep respecting the selected filters', async () => {
+  const k = await openingKit(); const ids = await k.setAccts({ 'Home Bank': 5000 }); await k.exp('2026-12-02', rs(100), ids['Home Bank'], 'Food', 'Swiggy'); await k.exp('2026-12-03', rs(70), ids['Home Bank'], 'Transport', 'Metro');
+  const r = reportFor(`from=2026-12-01&to=2026-12-31&categoryId=${k.cat('Food')}&kind=detailed`); eq([r.report.summary.grossExpenses, r.report.transactions.length], [rs(100), 1], 'the report is limited to the category'); truthy(reportHtml(r.report).includes('Category: Food'), 'the PDF states the filter'); truthy((await buildXlsx(r.report, r.snapshot, 'detailed')).size > 1500, 'the Excel export is produced from the filtered report');
+});
+
+// ----- the real app -----
+const label12 = METRICS.map((m) => m[0]);
+
+test('ADD ACTIONS: the floating button follows the page; Add credit card and Add account create exactly one record, appear immediately, and channels can never be created as accounts', async () => {
+  const f = await freshApp(); try {
+    const u = drive(f), { api, state } = await u.mods(), w = u.w, d = u.d; const fab = () => d.querySelector('.fab'); const go = async (id) => { w.location.hash = '#/' + id; await sleep(1000); };
+    const plan = { dashboard: ['txn', 'Add income or expense'], transactions: ['txn', 'Add income or expense'], budgets: ['txn', 'Add income or expense'], reports: ['txn', 'Add income or expense'], cards: ['cards', 'Add credit card'], accounts: ['accounts', 'Add account'] };
+    for (const [id, [kind, text]] of Object.entries(plan)) { await go(id); eq([fab().dataset.action, fab().getAttribute('aria-label'), fab().title, fab().classList.contains('hidden')], [kind, text, text, false], 'the button on ' + id); }
+    for (const id of ['master', 'settings', 'todos', 'notes', 'recurring', 'import']) { await go(id); truthy(fab().classList.contains('hidden'), 'hidden on ' + id); }
+    await go('dashboard'); fab().click(); await until(() => d.querySelector('.sheet h2')?.textContent === 'Add income / expense', 6000, 'the transaction form'); d.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await until(() => !d.querySelector('.overlay'), 4000, 'close');
+    // ---- Add credit card (from the Credit Cards page, without going to Master Settings) ----
+    await go('cards'); const cards0 = (await api.get('/bootstrap')).cards.length, pms0 = (await api.get('/bootstrap')).paymentMethods.length; fab().click(); await until(() => d.querySelector('.sheet h2')?.textContent === 'New credit card', 6000, 'the credit card form'); let sh = u.sheet();
+    eq(w.location.hash, '#/cards', 'no navigation to Master Settings'); for (const l of ['Card name', 'Bank name', 'Last four digits', 'Statement generation day', 'Payment due day', 'Payment due month', 'Credit limit (₹)']) truthy(u.ctl(sh, l), 'field ' + l);
+    u.type(u.ctl(sh, 'Card name'), 'Test Rewards Card'); u.type(u.ctl(sh, 'Bank name'), 'Test Bank'); u.type(u.ctl(sh, 'Statement generation day'), '5'); u.type(u.ctl(sh, 'Payment due day'), '25'); const save = u.btn('Save card', sh); save.click(); save.click(); await u.closed();
+    await until(() => /Test Rewards Card/.test(d.querySelector('#view').innerText), 8000, 'the new card on the Credit Cards page'); const b1 = await api.get('/bootstrap'); eq([b1.cards.length, b1.paymentMethods.length, b1.paymentMethods.filter((p) => p.name === 'Test Rewards Card').length], [cards0 + 1, pms0 + 1, 1], 'saved once; one payment method, no duplicates');
+    d.querySelector('#view').querySelector('button.btn.primary.sm') && truthy(u.btn('+ Add credit card'), 'the page also has its own Add credit card button'); u.btn('+ Add credit card').click(); await until(() => d.querySelector('.sheet h2')?.textContent === 'New credit card', 6000, 'the same form from the page button'); d.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await u.closed();
+    // ---- Add account ----
+    await go('accounts'); const total0 = (await api.get('/accounts?month=' + state.state.month)).totalPaise, pm1 = (await api.get('/bootstrap')).paymentMethods.length; fab().click(); await until(() => d.querySelector('.sheet h2')?.textContent === 'Add account', 6000, 'the account form'); sh = u.sheet();
+    const types = [...u.ctl(sh, 'Type').options].map((o) => o.text.trim()).sort(); eq(types, ['Bank Account', 'Cash'], 'only bank and cash accounts can be created: no UPI, Tap & Pay, credit or debit cards, other');
+    u.type(u.ctl(sh, 'Name'), 'Test Savings'); u.type(u.ctl(sh, 'Bank name'), 'Test Bank'); u.type(u.ctl(sh, 'Opening balance (₹)'), '2500'); const sv = u.btn('Save', sh); sv.click(); sv.click(); await u.closed();
+    await until(() => /Test Savings/.test(d.querySelector('#view').innerText), 8000, 'the new account on the Accounts page'); const b2 = await api.get('/bootstrap'), a2 = await api.get('/accounts?month=' + state.state.month); eq(b2.paymentMethods.length, pm1 + 1, 'one new payment method');
+    eq([a2.rows.find((r) => r.name === 'Test Savings').initialOpeningPaise, a2.totalPaise], [rs(2500), total0 + rs(2500)], 'its opening balance is counted at once'); truthy(d.querySelector('#view').innerText.includes('Total across all accounts'), 'balances refreshed');
+    u.btn('+ Add account').click(); await until(() => d.querySelector('.sheet h2')?.textContent === 'Add account', 6000, 'the page button'); d.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await u.closed();
+    eq(u.errs, []);
+  } finally { f.remove(); }
+});
+
+test('NOTES: "All notes" is replaced by an accessible arrow that opens the Notes page; pinned notes still open, edit and unpin', async () => {
+  const f = await freshApp(); try {
+    const u = drive(f), { api } = await u.mods(), d = u.d, w = u.w; const n = await api.post('/notes', { title: 'Passport', content: 'slot on the 20th' }); await api.put(`/notes/${n.id}/pin`, { pinned: true });
+    w.location.hash = '#/transactions'; await sleep(600); w.location.hash = '#/dashboard'; await until(() => [...d.querySelectorAll('#view .card')].some((c) => /Pinned notes/.test(c.innerText)), 12000, 'the pinned notes card');
+    const card = [...d.querySelectorAll('#view .card')].find((c) => /Pinned notes/.test(c.innerText)); truthy(!/All notes/i.test(card.innerText), 'the text link is gone'); const link = card.querySelector('a.icon-link'); truthy(link && link.querySelector('svg'), 'an arrow icon');
+    eq([link.getAttribute('aria-label'), link.title, link.getAttribute('href')], ['View all notes', 'View all notes', '#/notes']); const r = link.getBoundingClientRect(); truthy(r.width >= 44 && r.height >= 44, `touch target ${r.width}x${r.height}`);
+    const head = card.querySelector('.row.between').getBoundingClientRect(), lr = link.getBoundingClientRect(); truthy(lr.right <= head.right + 12 && lr.right >= head.right - 20, 'on the right of the header'); eq(link.textContent.trim(), '', 'icon only');
+    for (const text of ['Open', 'Edit', 'Unpin']) truthy([...card.querySelectorAll('button')].some((b) => b.textContent.includes(text)), 'pinned note action ' + text); link.click(); await until(() => u.w.location.hash === '#/notes', 4000, 'the Notes page'); await until(() => /Passport/.test(d.querySelector('#view').innerText), 8000, 'the note on the Notes page');
+    for (const theme of ['dark', 'light']) { d.documentElement.dataset.theme = theme; const c = getComputedStyle(link).color; truthy(c && c !== 'rgba(0, 0, 0, 0)', theme + ' colour'); }
+    eq(u.errs, []);
+  } finally { f.remove(); }
+});
+
+test('DETAILS (dashboard): every one of the 12 summary cards opens its own dialog for the selected month, showing exactly the card\'s amount, without leaving the dashboard', async () => {
+  const f = await freshApp(); try {
+    const u = drive(f), { api, state, util } = await u.mods(), w = u.w, d = u.d; await waitRows(u); const cards = () => [...d.querySelectorAll('#view .stat-btn')];
+    eq(cards().map((c) => c.querySelector('.lbl').textContent), label12, 'all twelve cards are buttons'); truthy(cards().every((c) => c.tagName === 'BUTTON' && /Show details/.test(c.getAttribute('aria-label')) && c.title === 'Show details'), 'labelled, focusable, with a hint');
+    const check = async (month) => {
+      const dash = await api.get('/dashboard?month=' + month), det = await api.get('/dashboard/details?month=' + month);       for (const [lab, metric] of METRICS) {
+        const card = cards().find((c) => c.querySelector('.lbl').textContent === lab), shown = card.querySelector('.val').textContent; card.scrollIntoView({ block: 'center' }); await sleep(120); const y0 = w.scrollY; card.focus({ preventScroll: true }); eq(d.activeElement, card); card.click(); await until(() => d.querySelector('.sheet .dd-head'), 8000, lab + ' dialog'); const sh = d.querySelector('.sheet'), t = sh.innerText;
+        eq(sh.querySelector('h2').textContent, lab, 'title'); truthy(t.includes(util.monthName(month)), lab + ' shows the month'); eq(sh.querySelector('.dd-big').textContent, shown === '—' ? 'Not set' : shown, lab + ': the dialog amount is the card amount'); eq([w.location.hash, state.state.month], ['#/dashboard', month], 'no navigation, month unchanged');
+        if (metric === 'opening') truthy(!/Credits|Debits|Transfers in|Income/.test(t), 'opening balances only'); if (metric === 'income') truthy(!/Refund:/.test(t), 'no refunds in income'); if (metric === 'direct') truthy(/Credit card purchases/.test(t), 'card purchases excluded and explained');
+        const totalLabel = { opening: 'Total opening balance', income: 'Total income & credits', expenses: 'Total expenses', refunds: 'Total refunds', direct: 'Total direct expenses', cash: 'Total actual cash balance', currentDues: 'Total remaining current-month dues', nextDues: 'Total next-month obligations', available: 'Current available balance', future: 'Estimated future balance' }[metric];
+        if (totalLabel) { const row = [...sh.querySelectorAll('.dd-total')].find((r) => r.innerText.toLowerCase().includes(totalLabel.toLowerCase())); truthy(row, lab + ' has its total row'); const want = det[{ opening: 'opening', income: 'income', expenses: 'expenses', refunds: 'refunds', direct: 'direct', cash: 'cash', currentDues: 'currentDues', nextDues: 'nextDues', available: 'available', future: 'future' }[metric]].totalPaise; truthy(row.innerText.includes(util.fmt(want)), `${lab}: the total row shows ${util.fmt(want)}`); }
+        const overflow = sh.querySelector('.sheet-body'); truthy(overflow.scrollHeight >= overflow.clientHeight, 'scrollable inside'); d.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await until(() => !d.querySelector('.overlay'), 4000, 'Escape closes'); eq(d.activeElement, card, 'focus returns to the card'); truthy(Math.abs(w.scrollY - y0) <= 3, `scroll kept after ${lab}: ${y0} -> ${w.scrollY}`);
+      }
+    };
+    await check(state.state.month); const m0 = state.state.month; d.querySelector('button[aria-label="Previous month"]').click(); await until(() => state.state.month === addMonthKey(m0, -1), 4000, 'the previous month'); await sleep(1200); await until(() => cards().length === 12, 8000, 'cards for the previous month'); await check(addMonthKey(m0, -1));
+    eq(u.errs, [], 'no runtime errors'); eq(d.querySelectorAll('.overlay').length, 0);
+  } finally { f.remove(); }
+});
+
+test('DETAILS (dashboard): empty months show helpful empty states; the budget popups offer to set one up; account and Unassigned popups still work', async () => {
+  const f = await freshApp(); try {
+    const u = drive(f), { api, state, sumd, util } = await u.mods(), w = u.w, d = u.d; await waitRows(u);
+    const expectText = { opening: /Opening Balance|opening/i, income: /No income or credits this month/, expenses: /No expenses this month/, refunds: /No refunds this month/, direct: /No direct expenses this month/, budget: /No budget for this month/, remaining: /No budget for this month/, cash: /Total actual cash balance/, currentDues: /No card payments due this month/, nextDues: /No card payments due next month/, available: /Current available balance/, future: /Estimated future balance/ };
+    for (const [, metric] of METRICS) { sumd.openSummaryDetail(metric, { month: '2020-01' }); await until(() => d.querySelector('.sheet .dd-head'), 8000, metric); const t = d.querySelector('.sheet').innerText; truthy(expectText[metric].test(t), `${metric} empty state: ${t.slice(0, 120)}`); truthy(t.includes('Jan 2020'), 'month shown');
+      if (metric === 'budget' || metric === 'remaining') { u.btn('Set up a budget').click(); await until(() => w.location.hash === '#/budgets', 4000, 'the budgets page'); await until(() => !d.querySelector('.overlay'), 4000, 'dialog closed'); w.location.hash = '#/dashboard'; await waitRows(u); } else { d.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await until(() => !d.querySelector('.overlay'), 4000, 'close'); } }
+    // the account popups from the previous release are untouched
+    const row = [...d.querySelectorAll('#view .acct-row')].find((r) => r.querySelector('span').textContent === 'Savings Account'); row.click(); await until(() => /Set opening balance/.test(d.querySelector('.sheet')?.innerText || ''), 6000, 'account popup'); d.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await until(() => !d.querySelector('.overlay'), 4000, 'close');
+    const un = [...d.querySelectorAll('#view .acct-row')].find((r) => r.querySelector('span').textContent === 'Unassigned'); truthy(un, 'Unassigned row still present'); un.click(); await until(() => /Why is this unassigned/.test(d.querySelector('.sheet')?.innerText || ''), 6000, 'Unassigned popup'); d.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await until(() => !d.querySelector('.overlay'), 4000, 'close');
+    eq(u.errs, []);
+  } finally { f.remove(); }
+});
+
+test('REPORTS layout: every filter has a visible label and fits; nothing overlaps or overflows from phone to desktop, light and dark; long names stay reachable; filters still work', async () => {
+  const f = await freshApp(); try {
+    const u = drive(f), { api, state } = await u.mods(), w = u.w, d = u.d; const long = 'Very Long Savings Account Name For The Layout Test 12345'; await api.post('/payment-methods', { name: long, type: 'bank', bank: 'Test' }); await state.loadMeta();
+    w.location.hash = '#/reports'; await until(() => d.querySelector('.rpt-filters'), 12000, 'the Reports page'); await sleep(600);
+    const overlap = (a, b) => !(a.right <= b.left + 1 || b.right <= a.left + 1 || a.bottom <= b.top + 1 || b.bottom <= a.top + 1); const inside = (r, c) => r.left >= c.left - 1 && r.right <= c.right + 1;
+    const measure = (tag) => {
+      const filters = d.querySelector('.rpt-filters'), box = filters.closest('.card').getBoundingClientRect(), fields = [...filters.querySelectorAll('.field')];
+      eq(fields.map((x) => x.querySelector('label').textContent), ['Category', 'Sub-category', 'Payment channel / method', 'Funding source', 'Payment type', 'Credit card'], tag + ': labels');
+      const rects = fields.map((x) => x.getBoundingClientRect()); fields.forEach((x, i) => { const l = x.querySelector('label'), lr = l.getBoundingClientRect(), s = x.querySelector('select'), sr = s.getBoundingClientRect(); truthy(inside(rects[i], box), `${tag}: field ${i} inside its card`); truthy(inside(lr, rects[i]) && l.scrollWidth <= l.clientWidth + 1 && lr.height > 8, `${tag}: label ${i} fully visible`); truthy(sr.width >= 150 && inside(sr, rects[i]), `${tag}: select ${i} fits (${Math.round(sr.width)}px)`); });
+      for (let i = 0; i < rects.length; i++) for (let j = i + 1; j < rects.length; j++) truthy(!overlap(rects[i], rects[j]), `${tag}: filters ${i} and ${j} overlap`);
+      truthy(d.documentElement.scrollWidth <= w.innerWidth + 1, `${tag}: no horizontal overflow (${d.documentElement.scrollWidth} > ${w.innerWidth})`);
+      for (const sel of ['.rpt-presets .seg', '.rpt-tabs']) { const c = d.querySelector(sel), cr = c.getBoundingClientRect(); truthy(c.scrollWidth <= c.clientWidth + 1, `${tag}: ${sel} not clipped`); for (const b of c.querySelectorAll('button')) truthy(inside(b.getBoundingClientRect(), cr), `${tag}: ${sel} button "${b.textContent}" inside`); }
+    };
+    for (const [W, H, name] of [[375, 812, 'phone'], [768, 1024, 'tablet'], [1100, 800, 'laptop'], [1280, 800, 'desktop']]) for (const theme of ['dark', 'light']) {
+      f.style.width = W + 'px'; f.style.height = H + 'px'; d.documentElement.dataset.theme = theme; await sleep(350); const tag = `${name}/${theme}`; measure(tag);
+      // custom range: labelled start / end date
+      u.btn('Custom', d.querySelector('.rpt-presets')).click(); await until(() => d.querySelector('.rpt-range'), 6000, 'the custom range'); await sleep(500); const rg = d.querySelector('.rpt-range'), rr = rg.getBoundingClientRect(); eq([...rg.querySelectorAll('label')].map((l) => l.textContent), ['Start date', 'End date'], tag + ': date labels');
+      truthy(inside(rr, rg.closest('.card').getBoundingClientRect()) && [...rg.querySelectorAll('.field')].every((x) => inside(x.getBoundingClientRect(), rr)), `${tag}: date controls fit`); truthy(d.documentElement.scrollWidth <= w.innerWidth + 1, `${tag}: no overflow with the date range`);
+      u.btn('Monthly', d.querySelector('.rpt-presets')).click(); await sleep(500);
+    }
+    // long names: selected, readable by tooltip, still inside the box, no overflow
+    f.style.width = '375px'; f.style.height = '812px'; await sleep(300); const fund = [...d.querySelectorAll('.rpt-filters select')].find((s) => s.getAttribute('aria-label') === 'Funding source'); u.pick(fund, 'Very Long Savings Account'); await sleep(700);
+    eq(fund.title, long, 'the full name is the tooltip'); truthy(fund.getBoundingClientRect().right <= fund.closest('.card').getBoundingClientRect().right + 1 && d.documentElement.scrollWidth <= w.innerWidth + 1, 'a long selected value does not break the layout'); fund.value = ''; fund.dispatchEvent(new Event('change', { bubbles: true })); await sleep(500);
+    // a filter still filters
+    const cat = [...d.querySelectorAll('.rpt-filters select')].find((s) => s.getAttribute('aria-label') === 'Category'); const food = [...cat.options].find((o) => o.text.trim() === 'Food'); cat.value = food.value; cat.dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(1200); await until(() => /Expenses \(gross\)/.test(d.querySelector('#view').innerText), 8000, 'the report'); const m = (await u.mods()).state.state.month, util = (await u.mods()).util;
+    const want = (await api.get('/reports' + api.qs({ from: util.monthStart(m), to: util.monthEnd(m), categoryId: food.value }))).summary.grossExpenses, all = (await api.get('/reports' + api.qs({ from: util.monthStart(m), to: util.monthEnd(m) }))).summary.grossExpenses; truthy(want > 0 && want < all, 'the category filter narrows the data');
+    await until(() => [...d.querySelectorAll('#view .stat')].some((s) => /Expenses \(gross\)/.test(s.innerText) && s.querySelector('.val').textContent === util.fmt(want)), 8000, 'the overview to show the filtered amount ' + util.fmt(want));    eq(u.errs, [], 'no runtime errors');
   } finally { f.remove(); }
 });
 

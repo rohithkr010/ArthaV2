@@ -38,8 +38,10 @@ export function accountBalances(s, asOf, { from = null } = {}) {
   for (const p of s.payments) if (inRange(p.paymentDate)) bucket(s.accountOfPm(p.fromPaymentMethodId), p.paymentDate).debits += p.amountPaise;   // card bill settlements
 
   const net = (o) => o.credits - o.debits + o.tin - o.tout;
+  // a period that ends before the opening balances take effect has no opening (the ledger agrees: cash before the opening month is 0)
+  const live = asOf >= start;
   const row = (name, b, initial, extra = {}) => {
-    const opening = initial + net(b.pre), o = b.cur;
+    const opening = live ? initial + net(b.pre) : 0, o = b.cur;
     return { ...extra, name, initialOpeningPaise: initial, openingPaise: opening, creditsPaise: o.credits, debitsPaise: o.debits, transfersInPaise: o.tin, transfersOutPaise: o.tout, balancePaise: opening + net(o) };
   };
   const rows = accounts.map((a) => row(a.name, acc.get(a.id), a.openingPaise || 0, { id: a.id, type: a.type, bank: a.bank || '', active: a.active }))

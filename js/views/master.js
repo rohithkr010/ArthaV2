@@ -72,19 +72,23 @@ function methodsTab(redraw) {
         p.type === 'credit_card' ? null : toggleBtn(p, '/payment-methods/' + p.id, redraw));
     })) : empty('💳', 'No payment methods')));
 }
-async function methodForm(p, done) {
+/**
+ * The payment method form. Used by Master Settings (all types) and by "Add account" on the Accounts page (types: ['bank', 'cash'] only, so a payment
+ * channel such as UPI or Tap & Pay, a card or a debit card can never be created there as a cash-holding account).
+ */
+export async function methodForm(p, done, { types = null, title = null } = {}) {
   let used = 0; if (p) { try { used = (await get('/payment-methods/' + p.id + '/usage')).count; } catch { /* ignore */ } }
-  sheet(p ? 'Edit payment method' : 'New payment method', (close) => {
+  sheet(title || (p ? 'Edit payment method' : 'New payment method'), (close) => {
     const name = h('input', { type: 'text', maxlength: 60, value: p?.name || '', placeholder: 'e.g. Google Pay, HDFC Savings, Google Wallet Tap & Pay' });
     const type = h('select', { disabled: !!p && used > 0 });
-    options(type, Object.entries(PM_TYPES).map(([value, label]) => ({ value, label })), { value: p?.type || 'bank' });
+    options(type, Object.entries(PM_TYPES).filter(([value]) => !types || types.includes(value)).map(([value, label]) => ({ value, label })), { value: p?.type || (types ? types[0] : 'bank') });
     const bank = h('input', { type: 'text', maxlength: 60, value: p?.bank || '', placeholder: 'e.g. HDFC Bank (optional)' });
     const desc = h('input', { type: 'text', maxlength: 200, value: p?.description || '', placeholder: 'Optional' });
     const link = h('select'); options(link, state.meta.paymentMethods.filter((x) => x.type === 'bank' && (x.active || x.id === p?.linkedAccountId)).map((x) => ({ value: x.id, label: x.name })), { placeholder: 'Not linked', value: p?.linkedAccountId });
     const opening = h('input', { type: 'text', inputmode: 'decimal', value: p?.openingPaise ? rupeesStr(p.openingPaise) : '', placeholder: '0.00' });
     const active = h('input', { type: 'checkbox', checked: p ? p.active : true });
     const msg = h('div', { class: 'alert err hidden' });
-    const fLink = field('Linked bank account', link, { hint: 'A debit card spends from this bank account (counted once, never twice).' }), fOpen = field('Opening balance (₹)', opening, { hint: 'The part of your opening balance that sits in this account. Used only for this account’s balance.' }), fBank = field('Bank name', bank);
+    const fLink = field('Linked bank account', link, { hint: 'A debit card spends from this bank account (counted once, never twice).' }), fOpen = field('Opening balance (₹)', opening, { hint: 'What this account held when you started using Artha. It is independent of your other accounts and is not income.' }), fBank = field('Bank name', bank);
     const note = h('div', { class: 'alert' });
     const sync = () => {
       const t = type.value;

@@ -2,13 +2,14 @@ import { h, fmt, fmt0, addMonths, monthName, fdate, fdateShort, monthStart, mont
 import { get, put, qs } from '../api.js';
 import { state, cats } from '../state.js';
 import { donut, legend, bars, progress, PALETTE } from '../charts.js';
-import { skeletons, chip, empty, toast, fail, sheet } from '../ui.js';
+import { skeletons, chip, empty, toast, fail, sheet, chevronRight } from '../ui.js';
 import { openTxnForm, openRefundForm, pickStatementToPay, openTxnDetail } from '../forms.js';
 import { openStatementDetail } from './cards.js';
 import { openTodoForm } from './todos.js';
 import * as DC from '../core/dates.js';
 import { openNoteView, openNoteForm } from './notes.js';
 import { openAccountDetails, openUnassignedDetails, openingReviewCard } from './accountpanel.js';
+import { openSummaryDetail, METRIC_OF } from './summarydetails.js';
 import { recordAsScheduled, modifyAndRecord, skipOccurrence } from './recurring.js';
 import { loadMeta } from '../state.js';
 import { put as putApi } from '../api.js';
@@ -40,13 +41,17 @@ export async function render(root, ctx) {
   await load();
 }
 
+let openMetric = null;   // set by draw(): opens a summary card's detail dialog for the selected month
 function stat(label, paise, { sub, accent, hero, tone } = {}) {
-  return h('div', { class: 'stat' + (hero ? ' hero' : ''), style: accent ? { '--accent': accent } : null },
-    h('div', { class: 'lbl' }, label), h('div', { class: 'val amt ' + (tone && paise < 0 ? 'neg' : '') }, paise == null ? '—' : fmt(paise)), sub && h('div', { class: 'sub' }, sub));
+  const metric = METRIC_OF[label], kids = [h('div', { class: 'lbl' }, label), h('div', { class: 'val amt ' + (tone && paise < 0 ? 'neg' : '') }, paise == null ? '—' : fmt(paise)), sub && h('div', { class: 'sub' }, sub)];
+  const cls = 'stat' + (hero ? ' hero' : ''), style = accent ? { '--accent': accent } : null;
+  // the whole card is one button: it opens the records and the calculation behind the amount (see views/summarydetails.js)
+  return metric && openMetric ? h('button', { type: 'button', class: cls + ' stat-btn', style, 'aria-label': `${label}: ${paise == null ? 'not set' : fmt(paise)}. Show details`, title: 'Show details', onclick: () => openMetric(metric) }, ...kids) : h('div', { class: cls, style }, ...kids);
 }
 
 function draw(host, d, reload, ctx) {
   const s = d.summary, b = d.balance, month = d.month;
+  openMetric = (metric) => openSummaryDetail(metric, { month });
   const quick = h('div', { class: 'quick' },
     qbtn('💸', 'Add Income / Expense', () => openTxnForm({ type: 'expense', onSaved: reload })), qbtn('⇄', 'Transfer Amount', () => openTxnForm({ type: 'transfer', onSaved: reload })),
     qbtn('↩️', 'Add Refund', () => openRefundForm({ onSaved: reload })), qbtn('💳', 'Record Card Payment', () => pickStatementToPay(reload)), qbtn('✅', 'Add To-Do', () => openTodoForm({ date: state.today, onSaved: reload })));
@@ -116,7 +121,7 @@ function draw(host, d, reload, ctx) {
       h('div', { class: 'right' }, h('div', { class: 'amt t' }, fmt(r.amountPaise))),
       h('div', { class: 'row wrap', style: { width: '100%' } }, h('button', { class: 'btn sm primary', onclick: () => recordAsScheduled(r, reload) }, 'Record'), h('button', { class: 'btn sm', onclick: () => modifyAndRecord(r, reload) }, 'Modify'), h('button', { class: 'btn sm', onclick: () => skipOccurrence(r, reload) }, 'Skip')))))) : null;
 
-  const notes = d.pinnedNotes?.length ? h('div', { class: 'card' }, h('div', { class: 'row between' }, h('h2', null, '📌 Pinned notes'), h('a', { href: '#/notes', class: 'small' }, 'All notes')),
+  const notes = d.pinnedNotes?.length ? h('div', { class: 'card' }, h('div', { class: 'row between' }, h('h2', null, '📌 Pinned notes'), h('a', { href: '#/notes', class: 'icon-link', 'aria-label': 'View all notes', title: 'View all notes' }, chevronRight())),
     h('div', { class: 'stack sm' }, d.pinnedNotes.map((n) => h('div', { class: 'card flat stack sm' }, h('b', null, n.title), h('div', { class: 'small', style: { whiteSpace: 'pre-wrap', wordBreak: 'break-word', maxHeight: '4.5em', overflow: 'hidden' } }, n.content),
       h('div', { class: 'row wrap' }, h('button', { class: 'btn sm', onclick: () => openNoteView(n, { onChanged: reload }) }, 'Open'), h('button', { class: 'btn sm', onclick: () => openNoteForm({ note: n, onSaved: reload }) }, '✎ Edit'),
         h('button', { class: 'btn sm', onclick: async () => { try { await put(`/notes/${n.id}/pin`, { pinned: false }); toast('Unpinned'); reload(); } catch (e) { fail(e); } } }, 'Unpin')))))) : null;

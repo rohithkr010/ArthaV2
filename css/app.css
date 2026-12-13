@@ -230,3 +230,40 @@ input[type=time]{width:100%;padding:11px 12px;border-radius:12px;border:1px soli
 .acct-row{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;padding:11px 6px;margin:0;background:none;border:0;border-bottom:1px solid var(--border);border-radius:8px;color:inherit;font:inherit;text-align:left;cursor:pointer;-webkit-tap-highlight-color:transparent}
 .acct-row:hover{background:var(--surface2)}.acct-row:active{background:var(--surface2);transform:scale(.995)}
 .acct-row:focus-visible{outline:2px solid var(--primary);outline-offset:-2px;background:var(--surface2)}
+/* ---- v14: page-aware floating button, arrow link, clickable summary cards, summary dialogs ---- */
+.fab{position:fixed}.fab .fab-ico{display:block;line-height:1}
+.fab[data-action="cards"] .fab-ico,.fab[data-action="accounts"] .fab-ico{font-size:26px}
+.fab .fab-badge{position:absolute;right:5px;top:5px;width:19px;height:19px;border-radius:50%;background:#fff;color:var(--primary);font-size:15px;font-weight:800;line-height:19px;text-align:center;box-shadow:0 1px 3px rgba(0,0,0,.3)}
+.icon-link{display:inline-flex;align-items:center;justify-content:center;min-width:44px;min-height:44px;margin:-9px -10px -9px 0;border-radius:12px;color:var(--muted);text-decoration:none;-webkit-tap-highlight-color:transparent}
+.icon-link:hover{background:var(--surface2);color:var(--text)}.icon-link:active{background:var(--surface2)}
+.icon-link:focus-visible{outline:2px solid var(--primary);outline-offset:-2px;color:var(--text)}
+.stat-btn{appearance:none;display:block;width:100%;font:inherit;color:inherit;text-align:left;cursor:pointer;-webkit-tap-highlight-color:transparent;transition:box-shadow .15s,transform .1s}
+.stat-btn::after{content:'\203A';position:absolute;right:11px;top:9px;font-size:18px;line-height:1;opacity:.45}
+.stat-btn:hover{box-shadow:0 6px 18px rgba(79,70,229,.22)}.stat-btn:hover::after{opacity:.9}
+.stat-btn:active{transform:scale(.99)}.stat-btn:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
+.stat.hero.stat-btn{color:#fff}
+.dd-head{text-align:center}.dd-big{font-size:26px;font-weight:800;margin-top:2px}
+.dd-wrap{min-width:0;overflow-wrap:anywhere}
+.dd-total{padding:10px 4px;border-top:2px solid var(--border);margin-top:2px}
+.dd-calc{padding:6px 4px;border-bottom:1px dashed var(--border);gap:12px}.dd-calc.total,.dd-calc.base{font-weight:700}.dd-calc.total{border-top:1px solid var(--border)}
+.dd-group{border:1px solid var(--border);border-radius:12px;background:var(--surface);padding:0 10px}
+.dd-group>summary{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:11px 2px;cursor:pointer;font-weight:600;list-style:none}
+.dd-group>summary::-webkit-details-marker{display:none}
+.dd-group>summary::before{content:'\25B8';margin-right:4px;transition:transform .12s;flex:none}.dd-group[open]>summary::before{transform:rotate(90deg)}
+.dd-group>summary>span:first-child{flex:1;min-width:0}
+.dd-group .dd-group{margin:6px 0}
+.dd-item .right{text-align:right;flex:none}.dd-line{padding:6px 0}
+
+/* ---- reports filters (v14) ----
+   Cause of the old layout: the filter boxes had no visible label (the first option 'All payment channels / methods' doubled as one and vanished
+   once a value was chosen) and sat in 170px columns, so long placeholders and names were cut off; the period buttons and report tabs could not wrap
+   and were clipped on phones. Now every filter has a label above it, columns are at least 210px (one column on a phone), and the buttons wrap. */
+.rpt-filters{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,210px),1fr));gap:12px 14px;align-items:end}
+.rpt-filters .field,.rpt-range .field{min-width:0}
+.rpt-filters .field>label,.rpt-range .field>label{white-space:normal;line-height:1.25}
+.rpt-filters select{width:100%;min-width:0;text-overflow:ellipsis}
+.rpt-range{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,160px),1fr));gap:12px 14px;width:100%}
+.rpt-nav:has(.rpt-range){justify-content:stretch}
+.rpt-presets{max-width:100%}.rpt-presets .seg{flex-wrap:wrap}.rpt-presets .seg button{flex:1 1 auto}
+.rpt-tabs{flex-wrap:wrap;overflow:visible}.rpt-tabs button{flex:1 1 auto}
+.rpt-foot{flex-wrap:wrap}

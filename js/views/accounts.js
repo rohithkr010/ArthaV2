@@ -5,7 +5,7 @@ import { get, qs } from '../api.js';
 import { state } from '../state.js';
 import { empty, skeletons, fail } from '../ui.js';
 import { monthPicker } from './dashboard.js';
-import { accountCard, openOpeningForm, openReconcile, openingReviewCard, openUnassignedDetails } from './accountpanel.js';
+import { accountCard, openOpeningForm, openReconcile, openingReviewCard, openUnassignedDetails, openAccountForm } from './accountpanel.js';
 
 export { openReconcile };
 
@@ -28,6 +28,6 @@ export async function render(root) {
         h('div', { class: 'small muted' }, 'Only records that cannot be attributed to an account appear here: legacy opening funds not yet allocated, and historical payments with no funding source.')) : null,
     ].filter(Boolean));
   }
-  root.append(h('div', { class: 'row between wrap' }, h('h1', null, 'Accounts'), monthPicker(load)), body);
+  root.append(h('div', { class: 'row between wrap' }, h('h1', null, 'Accounts'), monthPicker(load)), h('div', { class: 'row', style: { justifyContent: 'flex-end' } }, h('button', { class: 'btn primary sm', onclick: () => openAccountForm({ onSaved: load }) }, '+ Add account')), body);
   await load();
 }

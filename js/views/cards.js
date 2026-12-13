@@ -1,6 +1,7 @@
 import { h, fmt, fmt0, fdate, fdateShort, cap, toPaise, rupeesStr, monthName, dateInput } from '../util.js';
 import { get, put, del } from '../api.js';
-import { state } from '../state.js';
+import { state, loadMeta } from '../state.js';
+import { cardForm } from './master.js';
 import { sheet, field, chip, empty, skeletons, confirmDialog, toast, fail, segmented } from '../ui.js';
 import { openPaymentForm, openTxnDetail } from '../forms.js';
 import { txnRow } from './dashboard.js';
@@ -38,7 +39,7 @@ export async function render(root) {
   const mini = (l, p) => h('div', null, h('div', { class: 'small muted' }, l), h('div', { class: 'amt', style: { fontWeight: 700 } }, fmt(p)));
   const filt = h('select', { 'aria-label': 'Filter by card' }, h('option', { value: '' }, 'All cards'), ...state.meta.cards.map((c) => h('option', { value: c.id }, c.name)));
   filt.addEventListener('change', () => { cardFilter = filt.value; load(); });
-  root.append(h('div', { class: 'row between wrap' }, h('h1', null, 'Credit Cards'), h('div', { style: { minWidth: '180px' } }, filt)),
+  root.append(h('div', { class: 'row between wrap' }, h('h1', null, 'Credit Cards'), h('div', { class: 'row wrap' }, h('div', { style: { minWidth: '180px' } }, filt), h('button', { class: 'btn primary sm', onclick: () => cardForm(null, async () => { await loadMeta(); await load(); }) }, '+ Add credit card'))),
     h('div', { class: 'alert' }, 'Each purchase is assigned to a billing cycle by its date and counted in the month the bill is actually due. Statements marked “Estimated” are still open and may change.'), body);
   await load();
 }

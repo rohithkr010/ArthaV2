@@ -4,9 +4,18 @@ import { h, fmt, fdate, toPaise, rupeesStr, monthName } from '../util.js';
 import { get, put, post, qs } from '../api.js';
 import { state, fundingChoices, typeLabel, loadMeta } from '../state.js';
 import { sheet, field, options, toast, fail } from '../ui.js';
+import { methodForm } from './master.js';
 
 const mini = (label, paise) => h('div', null, h('div', { class: 'small muted' }, label), h('div', { class: 'amt' }, fmt(paise)));
 const kindLine = (r) => r.unassigned ? 'Not attributed to an account' : `${r.type === 'cash' ? 'Cash' : 'Bank account'}${r.bank ? ' · ' + r.bank : ''}${r.active === false ? ' · inactive' : ''}`;
+
+/**
+ * "Add account": the Payment Method Master's own form, limited to bank accounts and cash (a UPI / Tap & Pay channel, a card or a debit card is not a
+ * cash-holding account and cannot be created here). It saves through the same endpoint and validation as Master Settings, then refreshes meta and the caller.
+ */
+export function openAccountForm({ onSaved } = {}) {
+  return methodForm(null, async () => { await loadMeta(); await onSaved?.(); }, { types: ['bank', 'cash'], title: 'Add account' });
+}
 
 /** The account card (name, balance, opening, credits, debits, transfers in / out). onSetOpening adds the "Set opening balance" action. */
 export function accountCard(r, { onSetOpening, onOpenUnassigned } = {}) {

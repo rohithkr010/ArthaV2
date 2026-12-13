@@ -5,6 +5,10 @@ export function toast(msg, type = '') {
   const t = h('div', { class: 'toast ' + type, role: 'status' }, msg);
   toastHost().append(t); setTimeout(() => t.remove(), type === 'err' ? 5200 : 2800);
 }
+/** A right-pointing chevron (inline SVG; takes the surrounding text colour so it works in light and dark themes). */
+export function chevronRight() {
+  return h('svg:svg', { viewBox: '0 0 24 24', width: 22, height: 22, 'aria-hidden': 'true', focusable: 'false', fill: 'none', stroke: 'currentColor', 'stroke-width': 2.4, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }, h('svg:path', { d: 'M9 5l7 7-7 7' }));
+}
 export function errText(e) { return e?.message || 'Something went wrong.'; }
 export function fail(e) { if (!e?.handled) toast(errText(e), 'err'); }
 

@@ -5,6 +5,7 @@ import { buildStatements } from '../core/billing.js';
 import { balances, budgetLines } from '../core/ledger.js';
 import { buildReport } from '../core/reports.js';
 import { accountBalances } from '../core/accounts.js';
+import { monthDetails } from '../core/dashdetail.js';
 import { NO_FILTER } from '../core/ledger.js';
 import { ApiException, fail, bad } from '../core/errors.js';
 import { sumBy, sortBy } from '../core/util.js';
@@ -322,6 +323,8 @@ route('GET', '/dashboard', ({ q }) => {
     pinnedNotes: sortBy(ctx.store.data.notes.filter((n) => n.pinned), [(n) => n.updatedAt, 'desc']).map(noteOut), recurringDue: dueTemplates(ctx.store.data.recurring, t, s.settings.dueSoonDays).map((x) => recurOut(x.template, t)).map((r, i) => ({ ...r, level: r.overdue ? 'overdue' : 'soon' })),
     accounts: accountBalances(s, D.endOfMonth(first), { from: first }), openingReview: openingReview(ctx.store.data), budgets: rep.budgets, todosToday: pending, recent: recent.map((x) => toDto(s, x, map, refunds)) };
 });
+// the records and calculations behind every dashboard summary card for one month (same functions as the cards)
+route('GET', '/dashboard/details', ({ q }) => { const month = q.get('month') && D.isMonth(q.get('month')) ? q.get('month') : D.monthKey(today()); return monthDetails(snapshot(), month, today()); });
 route('GET', '/reports', ({ q }) => { const p = reportParams(q, today()); return buildReport(snapshot(), p.from, p.to, p.filter, today(), p.gran); });
 
 /** Used by the export modules. */
