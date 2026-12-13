@@ -194,15 +194,72 @@ export class Auth {
    * Authenticators without PRF still unlock the lock screen, but the PIN is needed once after each restart (documented limitation).
    */
   async _enrollPrf(credId) {
-    if (!this.store.vaultMeta || !this.store.vault) return false;
-    try {
-      const salt = crypto.getRandomValues(new Uint8Array(32)), challenge = crypto.getRandomValues(new Uint8Array(32));
-      const a = await navigator.credentials.get({ publicKey: { challenge, rpId: location.hostname, userVerification: 'required', timeout: 60000, allowCredentials: [{ type: 'public-key', id: unb64u(credId) }], extensions: { prf: { eval: { first: salt } } } } });
-      const out = a.getClientExtensionResults?.().prf?.results?.first; if (!out) return false;
-      const w = { salt: b64(salt), ...(await wrapDekPrf(this.store.vault.dekRaw, new Uint8Array(out))) };
-      await this.store.mutate((d) => { const c = d.auth.credentials.find((x) => x.id === credId); if (c) c.prf = w; }); return true;
-    } catch { return false; }
+  if (!this.store.vaultMeta || !this.store.vault) return false;
+
+  try {
+    const salt = crypto.getRandomValues(new Uint8Array(32));
+    const challenge = crypto.getRandomValues(new Uint8Array(32));
+
+    const a = await navigator.credentials.get({
+      publicKey: {
+        challenge,
+        rpId: location.hostname,
+        userVerification: 'required',
+        timeout: 60000,
+        allowCredentials: [
+          {
+            type: 'public-key',
+            id: unb64u(credId)
+          }
+        ],
+        extensions: {
+          prf: {
+            eval: {
+              first: salt
+            }
+          }
+        }
+      }
+    });
+
+    const prf = a.getClientExtensionResults?.().prf;
+    const out = prf?.results?.first;
+
+    if (!out) {
+      console.warn('[Artha PRF] No secret returned', {
+        enabled: prf?.enabled ?? null,
+        hasResults: !!prf?.results
+      });
+      return false;
+    }
+
+    const w = {
+      salt: b64(salt),
+      ...(await wrapDekPrf(
+        this.store.vault.dekRaw,
+        new Uint8Array(out)
+      ))
+    };
+
+    await this.store.mutate((d) => {
+      const c = d.auth.credentials.find(
+        (x) => x.id === credId
+      );
+
+      if (c) c.prf = w;
+    });
+
+    return true;
+
+  } catch (err) {
+    console.warn('[Artha PRF] Enrollment failed', {
+      name: err?.name ?? 'UnknownError',
+      message: err?.message ?? 'No message'
+    });
+
+    return false;
   }
+}
 
   async unlockWithBiometric() {
     const r = this.rec; if (!r?.credentials?.length) throw bad('Biometric unlock is not set up.', 'no_credentials');
