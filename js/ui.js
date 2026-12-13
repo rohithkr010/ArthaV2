@@ -27,6 +27,7 @@ export function sheet(title, build, { wide = false } = {}) {
   overlay.append(box);
   overlay.addEventListener('pointerdown', (e) => { if (e.target === overlay) close(); });
   document.addEventListener('keydown', onKey);
+  window.dispatchEvent(new Event('artha-modal-open'));   // floating chart labels, if any, are dismissed before the dialog appears
   document.body.append(overlay);
   body.append(build(close, body));
   setTimeout(() => overlay.querySelector('input:not([type=hidden]),select,textarea,button.primary')?.focus?.({ preventScroll: true }), 50);

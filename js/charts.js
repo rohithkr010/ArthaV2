@@ -2,15 +2,32 @@
 import { h, fmt, fmt0 } from './util.js';
 
 export const PALETTE = ['#4f46e5', '#f97316', '#16a34a', '#ec4899', '#0ea5e9', '#eab308', '#a855f7', '#14b8a6', '#ef4444', '#64748b', '#84cc16', '#f43f5e'];
-let tip;
-function tooltip(e, text) {
-  if (!tip) { tip = h('div', { style: { position: 'fixed', zIndex: 400, pointerEvents: 'none', background: '#0f172a', color: '#fff', padding: '6px 10px', borderRadius: '9px', fontSize: '12.5px', maxWidth: '240px', display: 'none' } }); document.body.append(tip); }
-  if (text === null) { tip.style.display = 'none'; return; }
-  tip.textContent = text; tip.style.display = 'block';
-  const x = Math.min(e.clientX + 12, innerWidth - 250); tip.style.left = Math.max(6, x) + 'px'; tip.style.top = (e.clientY + 14) + 'px';
+let tip, hideTimer;
+/** Hides the chart tooltip. Called on every event that makes a floating label stale (see tooltip()). */
+export function hideTooltip() { clearTimeout(hideTimer); if (tip) tip.style.display = 'none'; }
+function tooltip(e, text, { autoHide = 0 } = {}) {
+  if (!tip) {
+    tip = h('div', { class: 'chart-tip', role: 'tooltip' }); document.body.append(tip);
+    // A fixed-position label must never outlive the moment it describes: it is dismissed by scrolling, resizing, navigating, a tap anywhere,
+    // leaving the page, and by any dialog opening (ui.js announces that). Without this a tooltip left by a tap on a chart stayed on screen,
+    // fixed to the viewport, and painted over whatever form was opened next.
+    for (const ev of ['scroll', 'wheel', 'touchmove', 'resize', 'hashchange', 'pagehide', 'artha-modal-open']) addEventListener(ev, hideTooltip, { capture: true, passive: true });
+    addEventListener('pointerdown', hideTooltip, { capture: true, passive: true });
+    document.addEventListener('visibilitychange', hideTooltip);
+  }
+  if (text === null) { hideTooltip(); return; }
+  clearTimeout(hideTimer); tip.textContent = text; tip.style.display = 'block';
+  const x = Math.min(e.clientX + 12, innerWidth - 250); tip.style.left = Math.max(6, x) + 'px'; tip.style.top = Math.max(6, Math.min(e.clientY + 14, innerHeight - 40)) + 'px';
+  if (autoHide) hideTimer = setTimeout(hideTooltip, autoHide);
 }
-const hover = (el, text) => { el.addEventListener('pointermove', (e) => tooltip(e, text)); el.addEventListener('pointerleave', () => tooltip(null)); el.addEventListener('focus', () => { const r = el.getBoundingClientRect(); tooltip({ clientX: r.left, clientY: r.top }, text); }); el.addEventListener('blur', () => tooltip(null)); };
-const S = (tag, a) => h('svg:' + tag, a);
+/** Mouse: follows the pointer while over the mark. Touch: shows briefly on tap (there is no hover). Keyboard: while focused. */
+const hover = (el, text) => {
+  el.addEventListener('pointermove', (e) => { if (e.pointerType !== 'touch') tooltip(e, text); });
+  el.addEventListener('pointerup', (e) => { if (e.pointerType === 'touch') tooltip(e, text, { autoHide: 2200 }); });
+  el.addEventListener('pointerleave', () => hideTooltip());
+  el.addEventListener('focus', () => { const r = el.getBoundingClientRect(); tooltip({ clientX: r.left, clientY: r.top }, text); });
+  el.addEventListener('blur', () => hideTooltip());
+};const S = (tag, a) => h('svg:' + tag, a);
 const f2 = (n) => Math.round(n * 100) / 100;
 
 /** items: [{label, value(paise), color, onClick}] */

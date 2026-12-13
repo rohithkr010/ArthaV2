@@ -10,7 +10,7 @@ const today = () => state.today;
 const amountInput = (v) => h('input', { type: 'text', inputmode: 'decimal', class: 'amount-input num', placeholder: '0.00', autocomplete: 'off', value: v ?? '' });
 
 /** Opens the add/edit form for expense, income or transfer. */
-export function openTxnForm({ type = 'expense', txn = null, onSaved, defaults = {}, submit = null, lockType = false, title = null } = {}) {
+export function openTxnForm({ type = 'expense', txn = null, onSaved, defaults = {}, submit: customSave = null, lockType = false, title = null } = {}) {
   const editing = !!txn;
   const transferOnly = !editing && type === 'transfer';   // Transfer has its own button; Income / Expense share one form
   sheet(title || (editing ? `Edit ${txn.type}` : transferOnly ? 'Transfer between my accounts' : 'Add income / expense'), (close) => {
@@ -27,7 +27,7 @@ export function openTxnForm({ type = 'expense', txn = null, onSaved, defaults = 
       host.replaceChildren();
       const amount = refs.amount = amountInput(keep.amount ?? (txn ? rupeesStr(txn.amountPaise) : defaults.amount ?? ''));
       const date = refs.date = dateInput({ value: keep.date ?? txn?.date ?? defaults.date ?? today(), max: '2100-12-31' });
-      const desc = refs.desc = h('input', { type: 'text', maxlength: 200, value: keep.desc ?? txn?.description ?? defaults.description ?? '', placeholder: 'e.g. Lunch with team' });
+      const desc = refs.desc = h('input', { type: 'text', autocomplete: 'off', maxlength: 200, value: keep.desc ?? txn?.description ?? defaults.description ?? '', placeholder: 'e.g. Lunch with team' });
       const notes = refs.notes = h('textarea', { maxlength: 1000, placeholder: 'Optional notes' }, keep.notes ?? txn?.notes ?? '');
       const fAmount = field('Amount (₹)', amount);
       const fDate = field('Date', date);
@@ -79,27 +79,55 @@ export function openTxnForm({ type = 'expense', txn = null, onSaved, defaults = 
     draw();
 
     const msg = h('div', { class: 'alert err hidden', role: 'alert' });
-    const submit = async (again, btn) => {
-      msg.classList.add('hidden');
+    const showError = (text) => { msg.textContent = text; msg.classList.remove('hidden'); msg.scrollIntoView?.({ block: 'nearest' }); };
+    const rid2 = () => { ridv = uuid(); };
+    let saving = false;                                              // one save at a time: both buttons are locked while it runs
+    const buttons = [];
+    const setBusy = (on, active, label) => { saving = on; for (const b of buttons) { b.disabled = on; } if (active) active.textContent = on ? 'Saving\u2026' : label; };
+
+    /** Checks only the fields that exist for the CURRENT type (an income or a transfer never needs expense fields). Returns { paise } or { error, focus }. */
+    const validate = () => {
       const paise = toPaise(refs.amount.value);
-      if (!paise || paise <= 0) { msg.textContent = 'Enter a valid amount greater than zero (max 2 decimals).'; msg.classList.remove('hidden'); return; }
+      if (!paise || paise <= 0) return { error: 'Enter a valid amount greater than zero (max 2 decimals).', focus: refs.amount };
+      if (!refs.date.value) return { error: 'Choose a date.', focus: refs.date };
+      if (cur === 'expense') {
+        if (!refs.pm.value || refs.pm.value === '__card') return { error: 'Choose a payment method.', focus: refs.pm };
+        if (!refs.fFund.classList.contains('hidden') && !refs.fund.value) return { error: 'Choose the funding source: the bank account or card that actually pays.', focus: refs.fund };
+      } else if (cur === 'income') {
+        if (!refs.acct.value) return { error: 'Choose the bank account or cash that receives this income.', focus: refs.acct };
+      } else {
+        if (!refs.from.value) return { error: 'Choose the bank account the money comes from.', focus: refs.from };
+        if (!refs.to.value) return { error: 'Choose the bank account the money goes to.', focus: refs.to };
+        if (refs.from.value === refs.to.value) return { error: 'Source and destination must be different accounts.', focus: refs.to };
+      }
+      return { paise };
+    };
+    /** Reads the form into the request body using the stable record ids (never text taken from the screen). */
+    const collect = (paise) => {
       const body = { type: cur, date: refs.date.value, amountPaise: paise, description: refs.desc.value.trim(), notes: refs.notes.value.trim(), clientRequestId: editing ? undefined : ridv };
       if (cur === 'expense') Object.assign(body, { categoryId: +refs.cat.value || null, subCategoryId: +refs.sub.value || null, paymentMethodId: +refs.pm.value || null, billDueDate: refs.fDue.classList.contains('hidden') ? null : (refs.due.value || null), fundingSourceId: refs.fFund.classList.contains('hidden') ? null : (+refs.fund.value || null) });
       else if (cur === 'income') Object.assign(body, { source: refs.src.value.trim(), paymentMethodId: +refs.acct.value || null });
       else Object.assign(body, { paymentMethodId: +refs.from.value || null, toPaymentMethodId: +refs.to.value || null });
-      const label = btn.textContent; btn.disabled = true;
-      try {
-        editing ? await put('/transactions/' + txn.id, body) : submit ? await submit(body) : await post('/transactions', body);
-        if (cur === 'expense' && body.paymentMethodId) localStorage.setItem('artha.lastPm', body.paymentMethodId);
-        toast(editing ? 'Changes saved' : cur === 'expense' ? 'Expense added' : cur === 'income' ? 'Income added' : 'Transfer recorded', 'ok');
-        onSaved?.();
-        if (again) { keep = {}; rid2(); draw(); } else close();
-      } catch (e) { if (!e.handled) { msg.textContent = e.message; msg.classList.remove('hidden'); } } finally { btn.disabled = false; btn.textContent = label; }
+      return body;
     };
-    const rid2 = () => { ridv = uuid(); };
-    const b1 = h('button', { class: 'btn primary grow', onclick: (e) => submit(false, e.currentTarget) }, editing ? 'Save changes' : 'Save');
-    const b2 = editing ? null : h('button', { class: 'btn grow', onclick: (e) => submit(true, e.currentTarget) }, 'Save & add another');
-    return h('div', { class: 'stack' }, typeSel, host, msg, h('div', { class: 'row' }, b1, b2));
+    const save = async (again, btn) => {
+      if (saving) return;                                            // a second tap while the first is running is ignored
+      msg.classList.add('hidden');
+      const v = validate(); if (v.error) { showError(v.error); v.focus?.focus?.(); return; }
+      const body = collect(v.paise), label = btn.textContent;
+      setBusy(true, btn, label);
+      // 1) the save itself: only a failure HERE is reported as "not saved" (the database change is one atomic write, so nothing is half-saved)
+      try { editing ? await put('/transactions/' + txn.id, body) : customSave ? await customSave(body) : await post('/transactions', body); }
+      catch (e) { setBusy(false, btn, label); if (!e.handled) showError(e.message || 'The transaction could not be saved.'); return; }
+      // 2) the record is stored. Anything below is screen work; it can never turn a saved transaction into an error message.
+      try { if (cur === 'expense' && body.paymentMethodId) localStorage.setItem('artha.lastPm', body.paymentMethodId); } catch { /* private mode */ }
+      toast(editing ? 'Changes saved' : cur === 'expense' ? 'Expense added' : cur === 'income' ? 'Income added' : 'Transfer recorded', 'ok');
+      Promise.resolve().then(() => onSaved?.()).catch((e) => { console.error('Refresh after save failed', e); toast('Saved. The list could not refresh; reload to see it.', 'err'); });
+      if (again && !customSave) { keep = {}; rid2(); draw(); setBusy(false, btn, label); } else close();   // a new entry gets a new request id; the closed form is never reused
+    };
+    const b1 = h('button', { class: 'btn primary grow', type: 'button', onclick: (e) => save(false, e.currentTarget) }, editing ? 'Save changes' : 'Save');
+    const b2 = editing || customSave ? null : h('button', { class: 'btn grow', type: 'button', onclick: (e) => save(true, e.currentTarget) }, 'Save & add another');
+    buttons.push(b1); if (b2) buttons.push(b2);    return h('div', { class: 'stack' }, typeSel, host, msg, h('div', { class: 'row' }, b1, b2));
   });
 }
 const lastPm = () => { const v = localStorage.getItem('artha.lastPm'); return v && pms().some((p) => String(p.id) === v) ? v : undefined; };

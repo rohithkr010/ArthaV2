@@ -404,8 +404,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const until = async (fn, ms, what) => { const t0 = Date.now(); for (;;) { let v; try { v = fn(); } catch { v = null; } if (v) return v; if (Date.now() - t0 > ms) throw new Error('timed out waiting for ' + what); await sleep(100); } };
 const ROUTES = ['dashboard', 'transactions', 'cards', 'accounts', 'budgets', 'reports', 'todos', 'notes', 'recurring', 'import', 'master', 'settings'];
 async function openApp() {
-  const f = document.createElement('iframe'); f.style.cssText = 'position:fixed;left:-3000px;top:0;width:1100px;height:800px;border:0'; f.src = '../index.html?demo'; document.body.append(f);
-  await until(() => f.contentDocument?.readyState === 'complete' && f.contentWindow.__arthaBooted, 25000, 'the app to start'); return f;
+  const f = document.createElement('iframe'); f.style.cssText = 'position:fixed;left:0;top:0;width:1100px;height:800px;border:0;opacity:0.001;pointer-events:none;z-index:-1'; f.src = '../index.html?demo'; document.body.append(f);   // in view (an off-screen frame is not rendered, so animations would never run) but invisible
+  try { await until(() => f.contentDocument?.readyState === 'complete' && f.contentWindow.__arthaBooted, 25000, 'the app to start'); }
+  catch (e) { const d = f.contentDocument; throw new Error(`${e.message} (frame: ${d?.readyState}, booted=${!!f.contentWindow?.__arthaBooted}, text="${(d?.body?.innerText || '').slice(0, 160)}")`); }
+  return f;
 }
 async function signIn(f) {
   const d = f.contentDocument; await until(() => d.querySelector('.keypad'), 10000, 'the sign-in keypad'); for (const k of '246810') [...d.querySelectorAll('.keypad button')].find((b) => b.textContent === k).click();
@@ -455,6 +457,186 @@ test('service worker: one versioned snapshot per scope (no mixed releases), atom
   truthy(/startsWith\('artha-v'\)/.test(sw) && !/caches\.keys\(\)\.then\(\(ks\) => Promise\.all\(ks\.filter\(\(k\) => k !== VERSION\)/.test(sw), 'activation removes only old Artha snapshots, never other apps\' caches');
   const code = sw.replace(/\/\/.*$/gm, ''); truthy(!/indexedDB/i.test(code) && !/localStorage/.test(code), 'the worker never touches app data'); for (const need of ['js/boot.js', 'index.html', 'js/util.js', 'js/views/notes.js', 'js/local/vault.js']) truthy(list.includes(need), 'precached: ' + need);
   const html = await (await fetch('../index.html')).text(); truthy(html.indexOf('js/boot.js') > 0 && html.indexOf('js/boot.js') < html.indexOf('js/app.js'), 'boot.js runs before the app');
+});
+
+// ===================== UI regression: the REAL forms in the REAL app (saving errors, double clicks, floating artifacts) =====================
+async function freshApp() { for (const n of (await dbNames()).filter((x) => /demo/.test(x))) await deleteDatabase(n); const f = await openApp(); await signIn(f); return f; }
+function drive(f) {
+  const w = f.contentWindow, d = f.contentDocument, errs = [];
+  w.addEventListener('error', (e) => errs.push(e.message)); w.addEventListener('unhandledrejection', (e) => errs.push('rejection: ' + (e.reason?.message || e.reason)));
+  const u = {
+    w, d, errs,
+    btn: (txt, root = d) => [...root.querySelectorAll('button')].find((b) => b.textContent.trim() === txt),
+    sheet: () => d.querySelector('.sheet'),
+    async open(sel = '.fab') { const el = typeof sel === 'string' ? d.querySelector(sel) : sel; el.click(); await until(() => d.querySelector('.sheet'), 6000, 'the form to open'); await sleep(150); return d.querySelector('.sheet'); },
+    async closed() { await until(() => !d.querySelector('.overlay'), 6000, 'the form to close'); },
+    ctl: (sh, label) => [...sh.querySelectorAll('.field')].find((x) => x.querySelector('label')?.textContent === label)?.querySelector('select,input,textarea'),
+    pick(sel, text) { const o = [...sel.options].find((x) => x.text.trim() === text) || [...sel.options].find((x) => x.text.includes(text)); if (!o) throw new Error(`no option "${text}" in [${[...sel.options].map((x) => x.text.trim())}]`); sel.value = o.value; sel.dispatchEvent(new Event('change', { bubbles: true })); },
+    type(inp, v) { inp.value = v; inp.dispatchEvent(new Event('input', { bubbles: true })); },
+    alertText: (sh) => sh.querySelector('.alert.err:not(.hidden)')?.textContent || '',
+    async mods() { if (!w.__t) { const s = d.createElement('script'); s.type = 'module'; s.src = '/tests/frame-bridge.js'; d.head.append(s); await until(() => w.__t, 10000, 'the test bridge'); } return w.__t; },
+    async api() { return (await u.mods()).api; },
+  };
+  return u;
+}
+const txnsByDesc = async (api, desc) => (await api.get('/transactions?pageSize=500')).items.filter((t) => t.description === desc);
+
+test('UI: expense, UPI and Tap & Pay entries through the real form save exactly once with no runtime error; missing fields are explained; nothing is half-saved', async () => {
+  const f = await freshApp(); try {
+    const u = drive(f), api = await u.api(); const total = async () => (await api.get('/transactions?pageSize=1')).total; const meta = (await api.get('/bootstrap')).meta ?? (await api.get('/bootstrap')); const pm = (n) => (meta.paymentMethods || []).find((p) => p.name === n);
+    const fill = async (sh, { amount = '123.45', method, fund, desc }) => { u.type(sh.querySelector('.amount-input'), amount); const cat = u.ctl(sh, 'Category'); cat.value = cat.options[1].value; cat.dispatchEvent(new Event('change', { bubbles: true })); if (method) u.pick(u.ctl(sh, 'Payment method'), method); if (fund) u.pick(u.ctl(sh, 'Funding source'), fund); if (desc) u.type(u.ctl(sh, 'Description'), desc); };
+    let n0 = await total();
+    // cash expense: this is the exact path that raised "Cannot read properties of undefined (reading 'textContent')"
+    let sh = await u.open(); await fill(sh, { method: 'Cash', desc: 'UI-cash' }); u.btn('Save', sh).click(); await u.closed();
+    eq(await total(), n0 + 1, 'one record'); let [t] = await txnsByDesc(api, 'UI-cash'); eq([t.amountPaise, t.type, t.paymentMethodId, t.fundingSourceId ?? null], [12345, 'expense', pm('Cash').id, null]);
+    // missing mandatory fields: explained, nothing saved, form stays open and usable
+    n0 = await total(); sh = await u.open(); u.type(sh.querySelector('.amount-input'), '10'); u.ctl(sh, 'Payment method').value = ''; u.btn('Save', sh).click(); await sleep(250);
+    eq(u.alertText(sh), 'Choose a payment method.'); eq(await total(), n0, 'nothing saved'); truthy(u.sheet(), 'the form stays open');
+    u.pick(u.ctl(sh, 'Payment method'), 'Google Pay'); u.btn('Save', sh).click(); await sleep(250); truthy(/funding source/i.test(u.alertText(sh)), 'a UPI app needs a funding source: ' + u.alertText(sh)); eq(await total(), n0);
+    u.pick(u.ctl(sh, 'Funding source'), 'Personal Bank Account'); u.btn('Save', sh).click(); await sleep(400); eq(u.alertText(sh), 'Category is required.', 'the database layer states what is missing'); eq(await total(), n0, 'nothing saved without a category');
+    // UPI funded by a bank account (income / transfer fields were never needed)
+    u.pick(u.ctl(sh, 'Funding source'), 'Personal Bank Account'); u.type(u.ctl(sh, 'Description'), 'UI-upi-bank'); const cat = u.ctl(sh, 'Category'); cat.value = cat.options[1].value; cat.dispatchEvent(new Event('change', { bubbles: true })); u.btn('Save', sh).click(); await u.closed();
+    [t] = await txnsByDesc(api, 'UI-upi-bank'); eq([t.paymentMethodId, t.fundingSourceId], [pm('Google Pay').id, pm('Personal Bank Account').id]); eq(await total(), n0 + 1);
+    // UPI funded by a credit card: card liability, the bank balance is NOT reduced
+    const before = (await api.get('/accounts')).rows.find((r) => r.name === 'Personal Bank Account').balancePaise;
+    sh = await u.open(); await fill(sh, { amount: '1500', method: 'Google Pay', fund: 'Axis Bank Credit Card', desc: 'UI-upi-card' }); u.btn('Save', sh).click(); await u.closed();
+    [t] = await txnsByDesc(api, 'UI-upi-card'); eq([t.paymentMethodId, t.fundingSourceId], [pm('Google Pay').id, pm('Axis Bank Credit Card').id]); eq((await api.get('/accounts')).rows.find((r) => r.name === 'Personal Bank Account').balancePaise, before, 'a card purchase does not touch the bank balance');
+    // Tap & Pay funded by the debit card
+    sh = await u.open(); await fill(sh, { amount: '250', method: 'Google Wallet Tap & Pay', fund: 'HDFC Debit Card', desc: 'UI-tap' }); u.btn('Save', sh).click(); await u.closed();
+    [t] = await txnsByDesc(api, 'UI-tap'); eq([t.paymentMethodId, t.fundingSourceId], [pm('Google Wallet Tap & Pay').id, pm('HDFC Debit Card').id]);
+    eq(u.errs, [], 'no runtime errors or rejections');
+  } finally { f.remove(); }
+});
+
+test('UI: income and fund transfer save once; transfers are bank-only, never income or expense, and keep the total unchanged; independent validation per type', async () => {
+  const f = await freshApp(); try {
+    const u = drive(f), api = await u.api(); const total = async () => (await api.get('/transactions?pageSize=1')).total; const rows = async () => (await api.get('/accounts')).rows;
+    // income
+    let n0 = await total(), sh = await u.open(); u.btn('+ Income', sh).click(); await sleep(150); u.type(sh.querySelector('.amount-input'), '5000'); u.btn('Save', sh).click(); await sleep(250);
+    eq(u.alertText(sh), 'Choose the bank account or cash that receives this income.'); eq(await total(), n0, 'nothing saved without a receiving account');
+    u.pick(u.ctl(sh, 'Receiving account'), 'Personal Bank Account'); u.type(u.ctl(sh, 'Income source'), 'UI-salary'); u.btn('Save', sh).click(); await u.closed();
+    eq(await total(), n0 + 1); const inc = (await api.get('/transactions?pageSize=500')).items.find((t) => t.source === 'UI-salary'); eq([inc.type, inc.amountPaise], ['income', 500000]);
+    // transfer
+    f.contentWindow.location.hash = '#/dashboard'; await sleep(600); const r0 = await rows(), sum0 = r0.reduce((s, r) => s + r.balancePaise, 0), dash0 = await api.get('/dashboard?month=2026-12'); n0 = await total();
+    sh = await u.open(u.btn('Transfer Amount', u.d.querySelector('#view')) || [...u.d.querySelectorAll('.quick button, button')].find((b) => /Transfer Amount/.test(b.textContent)));
+    const banks = r0.filter((r) => r.type === 'bank').map((r) => r.name).sort(); eq([...u.ctl(sh, 'From').options].slice(1).map((o) => o.text.trim()).sort(), banks, 'only bank accounts are offered (no cash, UPI, cards)'); eq([...u.ctl(sh, 'To').options].slice(1).map((o) => o.text.trim()).sort(), banks);
+    u.type(sh.querySelector('.amount-input'), '777'); u.btn('Save', sh).click(); await sleep(250); truthy(/money comes from/i.test(u.alertText(sh)), u.alertText(sh));
+    u.pick(u.ctl(sh, 'From'), 'Personal Bank Account'); u.btn('Save', sh).click(); await sleep(250); truthy(/goes to/i.test(u.alertText(sh)), u.alertText(sh)); eq(await total(), n0);
+    u.pick(u.ctl(sh, 'To'), 'Personal Bank Account'); u.btn('Save', sh).click(); await sleep(250); truthy(/different accounts/i.test(u.alertText(sh)) || u.ctl(sh, 'To').value === '', 'same account refused'); eq(await total(), n0);
+    u.pick(u.ctl(sh, 'To'), 'Savings Account'); u.btn('Save', sh).click(); await u.closed(); eq(await total(), n0 + 1, 'one transfer record');
+    const r1 = await rows(), by = (rs, n) => rs.find((r) => r.name === n).balancePaise; eq(by(r1, 'Personal Bank Account'), by(r0, 'Personal Bank Account') - 77700); eq(by(r1, 'Savings Account'), by(r0, 'Savings Account') + 77700); eq(r1.reduce((s, r) => s + r.balancePaise, 0), sum0, 'total across accounts unchanged');
+    const dash1 = await api.get('/dashboard?month=2026-12'); eq([dash1.summary.income, dash1.summary.expenses], [dash0.summary.income, dash0.summary.expenses], 'a transfer is neither income nor expense'); eq(dash1.balance.actualCashPaise, dash0.balance.actualCashPaise, 'actual cash unchanged');
+    eq(u.errs, []);
+  } finally { f.remove(); }
+});
+
+test('UI: repeated Save clicks create ONE transaction; Save & add another resets the form; editing keeps the count; failed saves leave nothing behind', async () => {
+  const f = await freshApp(); try {
+    const u = drive(f), api = await u.api(); const total = async () => (await api.get('/transactions?pageSize=1')).total;
+    const fill = (sh, desc, amount = '40') => { u.type(sh.querySelector('.amount-input'), amount); const cat = u.ctl(sh, 'Category'); cat.value = cat.options[1].value; cat.dispatchEvent(new Event('change', { bubbles: true })); u.pick(u.ctl(sh, 'Payment method'), 'Cash'); u.type(u.ctl(sh, 'Description'), desc); };
+    let n0 = await total(), sh = await u.open(); fill(sh, 'UI-triple'); const save = u.btn('Save', sh), again = u.btn('Save & add another', sh); save.click(); save.click(); again.click(); save.click(); await u.closed(); await sleep(300);
+    eq(await total(), n0 + 1, 'three or four taps = one transaction'); eq((await txnsByDesc(api, 'UI-triple')).length, 1);
+    // Save & add another
+    n0 = await total(); sh = await u.open(); fill(sh, 'UI-again-1'); u.btn('Save & add another', sh).click(); await sleep(500);
+    eq(await total(), n0 + 1); const sh2 = u.sheet(); truthy(sh2, 'the form stays open'); eq([sh2.querySelector('.amount-input').value, u.ctl(sh2, 'Description').value], ['', ''], 'the form is reset'); truthy(!u.btn('Save', sh2).disabled && !u.btn('Save & add another', sh2).disabled, 'buttons are usable again');
+    fill(sh2, 'UI-again-2', '41'); u.btn('Save', sh2).click(); await u.closed(); eq(await total(), n0 + 2); eq((await txnsByDesc(api, 'UI-again-1')).length + (await txnsByDesc(api, 'UI-again-2')).length, 2);
+    // a save the database rejects is reported as a failure and leaves nothing: the 'Cash' method is made inactive after the form was filled
+    const methods = (await api.get('/bootstrap')).meta?.paymentMethods ?? (await api.get('/bootstrap')).paymentMethods; const cash = methods.find((p) => p.name === 'Cash');
+    n0 = await total(); sh = await u.open(); fill(sh, 'UI-rejected'); await api.put('/payment-methods/' + cash.id, { ...cash, active: false }); u.btn('Save', sh).click(); await sleep(500);
+    truthy(u.alertText(sh).length > 0 && /inactive|active|payment method/i.test(u.alertText(sh)), 'a rejected save is explained: ' + u.alertText(sh)); eq(await total(), n0, 'no record created'); truthy(!u.btn('Save', sh).disabled, 'Save is usable again');
+    // an error AFTER a successful save (the screen refresh) is never reported as a failed save and never causes a second record
+    await api.put('/payment-methods/' + cash.id, { ...cash, active: true }); const forms = (await u.mods()).forms; let refreshes = 0; u.d.querySelector('.overlay').remove();
+    forms.openTxnForm({ onSaved: () => { refreshes++; throw new Error('boom in refresh'); } }); await sleep(300); sh = u.sheet(); fill(sh, 'UI-refresh-fails'); u.btn('Save', sh).click(); await u.closed(); await sleep(300);
+    eq([refreshes, (await txnsByDesc(api, 'UI-refresh-fails')).length], [1, 1], 'saved exactly once even though the refresh threw'); truthy(!/boom|could not be saved/i.test(u.d.body.innerText.split('Add income')[0] || ''), 'not shown as a failed save');
+  } finally { f.remove(); }
+});
+
+test('UI: editing a transaction, recording a scheduled item and a refund through the real forms work', async () => {
+  const f = await freshApp(); try {
+    const u = drive(f), api = await u.api(); const { forms, rec } = await u.mods(); const total = async () => (await api.get('/transactions?pageSize=1')).total;
+    const items = (await api.get('/transactions?pageSize=500')).items; const exp = items.find((t) => t.type === 'expense' && !t.fundingUnresolved && t.description); const n0 = await total();
+    forms.openTxnDetail(exp.id); await until(() => u.btn('✎ Edit'), 6000, 'the detail sheet'); u.btn('✎ Edit').click(); await sleep(500); let sh = u.sheet(); eq(u.alertText(sh), ''); u.type(sh.querySelector('.amount-input'), '9.99'); u.btn('Save changes', sh).click(); await u.closed();
+    eq([(await api.get('/transactions/' + exp.id)).transaction.amountPaise, await total()], [999, n0], 'edited in place, no new record');
+    // recurring: "Modify" opens the same form but saves through the template (this used the shadowed save function too)
+    const meta = (await api.get('/bootstrap')).meta ?? (await api.get('/bootstrap')); const bank = meta.paymentMethods.find((p) => p.name === 'Personal Bank Account');
+    const tpl = await api.post('/recurring', { name: 'UI-rent', type: 'income', amountPaise: 1000000, source: 'Rent received', paymentMethodId: bank.id, frequency: 'monthly', startDate: '2026-12-10', reminder: true }); const rl = await api.get('/recurring'); const r = (Array.isArray(rl) ? rl : rl.items).find((x) => x.name === 'UI-rent'); const n1 = await total();
+    let done = 0; rec.modifyAndRecord(r, () => { done++; }); await until(() => u.sheet(), 6000, 'the record form'); sh = u.sheet(); eq(u.btn('Save & add another', sh), undefined, 'no add-another for a scheduled item'); u.btn('Save', sh).click(); await u.closed(); await sleep(300);
+    eq([await total(), done], [n1 + 1, 1], 'recorded once through the template');
+    // refund of an expense through the form
+    const refundable = (await api.get('/transactions?pageSize=500')).items.find((t) => t.type === 'expense' && t.description === exp.description); const rn = await total();
+    await forms.openRefundForm({ expenseId: refundable.id }); await until(() => u.sheet(), 6000, 'the refund form'); sh = u.sheet(); u.type(sh.querySelector('.amount-input'), '1'); u.btn('Save refund', sh).click(); await u.closed(); eq(await total(), rn + 1, 'refund recorded once');
+    eq(u.errs, []);
+  } finally { f.remove(); }
+});
+
+test('UI: inactive payment methods are not offered for new entries (income, expense, transfer, funding) and the business layer refuses them; history stays', async () => {
+  const f = await freshApp(); try {
+    const u = drive(f), api = await u.api(); const st = (await u.mods()).state; const meta = (await api.get('/bootstrap')).meta ?? (await api.get('/bootstrap')); const sav = meta.paymentMethods.find((p) => p.name === 'Savings Account'), axis = meta.paymentMethods.find((p) => p.name === 'Axis Bank Credit Card');
+    const used = (await api.get('/transactions?pageSize=500')).items.filter((t) => t.paymentMethodId === axis.id || t.fundingSourceId === axis.id).length; truthy(used > 0, 'the card has history');
+    await api.put('/payment-methods/' + sav.id, { ...sav, active: false }); await api.put('/payment-methods/' + axis.id, { ...axis, active: false }); await st.loadMeta();
+    let sh = await u.open(); const names = (sel) => [...sel.options].map((o) => o.text.trim()); truthy(!names(u.ctl(sh, 'Payment method')).some((x) => /Savings Account|Axis Bank Credit Card/.test(x)), 'not in the payment method list'); u.pick(u.ctl(sh, 'Payment method'), 'Google Pay'); truthy(!names(u.ctl(sh, 'Funding source')).some((x) => /Savings Account|Axis Bank Credit Card/.test(x)), 'not in the funding list');
+    u.btn('+ Income', sh).click(); await sleep(150); truthy(!names(u.ctl(sh, 'Receiving account')).includes('Savings Account'), 'not in the receiving account list'); sh.closest('.overlay').remove();
+    sh = await u.open(u.btn('Transfer Amount') || [...u.d.querySelectorAll('button')].find((b) => /Transfer Amount/.test(b.textContent))); truthy(!names(u.ctl(sh, 'To')).includes('Savings Account') && !names(u.ctl(sh, 'From')).includes('Savings Account'), 'not in the transfer lists'); sh.closest('.overlay').remove();
+    const today = '2026-12-12'; for (const [type, body] of [['income', { type: 'income', date: today, amountPaise: 100, source: 'x', paymentMethodId: sav.id }], ['expense', { type: 'expense', date: today, amountPaise: 100, categoryId: meta.categories[0].id, paymentMethodId: axis.id }], ['expense via funding', { type: 'expense', date: today, amountPaise: 100, categoryId: meta.categories[0].id, paymentMethodId: meta.paymentMethods.find((p) => p.name === 'Google Pay').id, fundingSourceId: axis.id }]]) { const e = await rejects(api.post('/transactions', body), undefined, type); truthy(e.status >= 400 || e.code, type + ' refused'); }
+    eq((await api.get('/transactions?pageSize=500')).items.filter((t) => t.paymentMethodId === axis.id || t.fundingSourceId === axis.id).length, used, 'history is kept and still reported');
+    await api.put('/payment-methods/' + sav.id, { ...sav, active: true }); await st.loadMeta(); sh = await u.open(); u.btn('+ Income', sh).click(); await sleep(150); truthy(names(u.ctl(sh, 'Receiving account')).includes('Savings Account'), 'reactivated methods return');
+  } finally { f.remove(); }
+});
+
+// ---- the floating-artifact regression: nothing may paint over a dialog's scrolling form ----
+const SCAN_STEP = 12;
+/** Scrolls a dialog top -> bottom -> top and reports every sampled point of the dialog whose topmost element is not part of the dialog. */
+async function scanSheet(d) {
+  const sh = d.querySelector('.sheet'), body = sh.querySelector('.sheet-body'), r = sh.getBoundingClientRect(), vh = d.defaultView.innerHeight, vw = d.defaultView.innerWidth, hits = new Set();
+  const sweep = async () => { for (let y = r.top + 10; y < Math.min(r.bottom, vh) - 6; y += SCAN_STEP) for (let x = r.left + 10; x < Math.min(r.right, vw) - 10; x += SCAN_STEP) { const top = d.elementFromPoint(x, y); if (top && !sh.contains(top)) hits.add(`${top.tagName}.${(top.className || top.id || '').toString().slice(0, 30)}`); } };
+  const max = body.scrollHeight - body.clientHeight; const stops = [0, max * .25, max * .5, max * .75, max, max * .5, 0].map(Math.round);
+  for (const s of stops) { body.scrollTop = s; await sleep(60); await sweep(); }
+  const labels = [...sh.querySelectorAll('label')].filter((l) => { const lr = l.getBoundingClientRect(); return lr.width && lr.bottom > r.top && lr.top < r.bottom; }); return { hits: [...hits], scrollable: max, labels: labels.length };
+}
+
+test('chart tooltip (the floating dark label that stayed over dialogs): shown on hover / tap, dismissed by tap, scroll, navigation and any dialog opening, and layered BELOW dialogs', async () => {
+  const f = await freshApp(); try {
+    const u = drive(f), w = u.w; w.location.hash = '#/dashboard'; await sleep(1200); const slice = u.d.querySelector('svg[aria-label="Donut chart"] [role=button]'); truthy(slice, 'a chart is on the dashboard');
+    const tip = () => [...u.d.querySelectorAll('.chart-tip')][0], shown = () => !!tip() && getComputedStyle(tip()).display !== 'none'; const r = slice.getBoundingClientRect(); const pe = (type, o = {}) => new w.PointerEvent(type, { bubbles: true, clientX: r.left + 5, clientY: r.top + 5, ...o });
+    slice.dispatchEvent(pe('pointermove', { pointerType: 'mouse' })); truthy(shown(), 'mouse hover shows it'); slice.dispatchEvent(pe('pointerleave', { pointerType: 'mouse' })); truthy(!shown(), 'leaving hides it');
+    slice.dispatchEvent(pe('pointermove', { pointerType: 'touch' })); truthy(!shown(), 'touch has no hover'); slice.dispatchEvent(pe('pointerup', { pointerType: 'touch' })); truthy(shown(), 'a tap shows it briefly'); await sleep(2500); truthy(!shown(), 'and it hides by itself');
+    for (const how of ['scroll', 'wheel', 'resize', 'hashchange', 'artha-modal-open']) { slice.dispatchEvent(pe('pointermove', { pointerType: 'mouse' })); truthy(shown()); w.dispatchEvent(new w.Event(how)); truthy(!shown(), how + ' hides it'); }
+    slice.dispatchEvent(pe('pointermove', { pointerType: 'mouse' })); u.d.body.dispatchEvent(pe('pointerdown', { pointerType: 'touch' })); truthy(!shown(), 'a tap elsewhere hides it');
+    // the reported situation: a tooltip is up, the user opens "Add income / expense"
+    slice.dispatchEvent(pe('pointermove', { pointerType: 'mouse' })); truthy(shown()); await u.open(); truthy(!shown(), 'opening a dialog dismisses it'); u.d.querySelector('.overlay').remove();
+    const z = (el) => Number(getComputedStyle(el).zIndex); slice.dispatchEvent(pe('pointermove', { pointerType: 'mouse' })); const ov = u.d.createElement('div'); ov.className = 'overlay'; u.d.body.append(ov); truthy(z(tip()) < z(ov), `even a stale tooltip (z ${z(tip())}) is below a dialog (z ${z(ov)})`); ov.remove(); slice.dispatchEvent(pe('pointerleave', { pointerType: 'mouse' }));
+  } finally { f.remove(); }
+});
+
+test('dialogs: nothing paints over the scrolling form of ANY dialog (tooltip, update notice, floating button, toast zone), in light and dark, phone and desktop sizes', async () => {
+  const f = await freshApp(); try {
+    const u = drive(f), w = u.w, d = u.d, api = await u.api(); const { forms, notes, rec } = await u.mods();
+    const exp = (await api.get('/transactions?pageSize=500')).items.find((t) => t.type === 'expense' && t.description); const ids = {};
+    const openers = {
+      'Add income / expense': () => forms.openTxnForm({}), 'Add income': async () => { forms.openTxnForm({}); await sleep(250); u.btn('+ Income', u.sheet()).click(); }, 'Transfer': () => forms.openTxnForm({ type: 'transfer' }),
+      'Edit transaction': () => forms.openTxnForm({ txn: exp }), 'Transaction detail': () => forms.openTxnDetail(exp.id), 'Refund': () => forms.openRefundForm({ expenseId: exp.id }), 'Record card payment': () => forms.pickStatementToPay(),
+      'Note': () => notes.openNoteForm({}), 'Recurring': () => rec.openRecurringForm({}),
+    };
+    const viaPage = { 'Category (Master)': ['master', '+ Category'], 'Budget': ['budgets', '+ New budget'] };
+    const sizes = [['phone', 375, 812], ['small phone', 360, 640], ['desktop', 1100, 800]], themes = ['dark', 'light'];
+    const artifacts = async () => { // everything that could ever float: a stale tooltip, the update notice (as the app creates it), a toast
+      w.location.hash = '#/dashboard'; await sleep(900); const s = d.querySelector('svg[aria-label="Donut chart"] [role=button]'); if (s) { const r = s.getBoundingClientRect(); s.dispatchEvent(new w.PointerEvent('pointermove', { bubbles: true, pointerType: 'mouse', clientX: 30, clientY: Math.round(w.innerHeight * .7) })); }
+      if (!d.getElementById('update-banner')) { const b = d.createElement('div'); b.id = 'update-banner'; b.className = 'update-banner'; b.innerHTML = '<span>A new version of Artha is ready.</span><button class="btn sm primary">Update now</button><button class="btn sm ghost">✕</button>'; d.body.append(b); } };
+    const results = {}; let dialogs = 0;
+    for (const [sizeName, W, H] of sizes) for (const theme of themes) {
+      f.style.width = W + 'px'; f.style.height = H + 'px'; d.documentElement.dataset.theme = theme; await sleep(250);
+      const runOne = async (name, open) => { await artifacts(); await open(); await until(() => d.querySelector('.sheet'), 8000, name + ' to open'); await until(() => getComputedStyle(d.querySelector('.sheet')).transform === 'none', 8000, name + ' to finish its slide-in'); await sleep(150);
+        const sh = d.querySelector('.sheet'); const tip = d.querySelector('.chart-tip'); truthy(!tip || getComputedStyle(tip).display === 'none', `${name}: the stale tooltip is dismissed when the dialog opens`);
+        const ban = d.getElementById('update-banner'); if (ban) truthy(Number(getComputedStyle(ban).zIndex) < Number(getComputedStyle(d.querySelector('.overlay')).zIndex), `${name}: the update notice is layered below the dialog`);
+        const r = await scanSheet(d); eq(r.hits, [], `${name} @${sizeName}/${theme}: elements painted over the dialog`); dialogs++;
+        // header and buttons stay reachable: the title row is not scrolled away, the dialog fits in the viewport
+        const hd = sh.querySelector('header').getBoundingClientRect(), sr = sh.getBoundingClientRect(); truthy(hd.top >= sr.top - 1 && hd.bottom <= sr.bottom && sr.bottom <= H + 1 && sr.top >= -1, `${name}: header visible and dialog inside the viewport (header ${Math.round(hd.top)}-${Math.round(hd.bottom)}, dialog ${Math.round(sr.top)}-${Math.round(sr.bottom)}, viewport ${H})`);
+        d.querySelector('.overlay').remove(); await sleep(60); };
+      for (const [name, open] of Object.entries(openers)) { try { await runOne(name, open); } catch (e) { throw new Error(`[${sizeName}/${theme}] ${name}: ${e.message}`); } }
+      for (const [name, [route, label]] of Object.entries(viaPage)) { try { await runOne(name, async () => { w.location.hash = '#/' + route; await sleep(1100); u.btn(label, d.querySelector('#view')).click(); }); } catch (e) { throw new Error(`[${sizeName}/${theme}] ${name}: ${e.message}`); } }
+    }
+    truthy(dialogs >= 3 * 2 * 11, 'every dialog was scanned at every size and theme (' + dialogs + ')'); eq(u.errs, []);
+  } finally { f.remove(); }
 });
 
 test('backup folder: latest file is overwritten, once per day; permission is respected', async () => {
@@ -959,7 +1141,9 @@ test('demo dataset is separate, has cards with different cycles, refunds, paymen
 
 // ---------------------------------------------------------------- runner
 const out = document.getElementById('out'); const results = []; let pass = 0;
+const only = new URLSearchParams(location.search).get('only');   // tests/index.html?only=SMOKE runs just the tests whose name contains that text
 for (const t of tests) {
+  if (only && !t.name.includes(only)) continue;
   const row = document.createElement('div');
   try { await t.fn(); pass++; results.push({ name: t.name, ok: true }); row.className = 'ok'; row.textContent = '✓ ' + t.name; }
   catch (e) { results.push({ name: t.name, ok: false, error: String(e?.stack || e) }); row.className = 'bad'; row.textContent = '✗ ' + t.name; const pre = document.createElement('pre'); pre.textContent = String(e?.message || e); row.append(pre); }

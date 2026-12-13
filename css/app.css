@@ -39,7 +39,7 @@ a{color:var(--primary)}
 .bottomnav a,.bottomnav button{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:11px;color:var(--muted);text-decoration:none;background:none;border:0;cursor:pointer}
 .bottomnav .ico{font-size:21px;line-height:1}
 .bottomnav .on{color:var(--primary);font-weight:600}
-.fab{position:fixed;right:16px;bottom:calc(var(--nav-h) + 16px + env(safe-area-inset-bottom));z-index:31;width:56px;height:56px;border-radius:50%;border:0;background:var(--primary);color:var(--primary-ink);font-size:30px;line-height:1;box-shadow:0 8px 24px rgba(79,70,229,.45);cursor:pointer}
+.fab{position:fixed;right:16px;bottom:calc(var(--nav-h) + 16px + env(safe-area-inset-bottom));z-index:var(--z-fab);width:56px;height:56px;border-radius:50%;border:0;background:var(--primary);color:var(--primary-ink);font-size:30px;line-height:1;box-shadow:0 8px 24px rgba(79,70,229,.45);cursor:pointer}
 @media (min-width:900px){
   .shell{grid-template-columns:248px 1fr}
   .side{display:flex;flex-direction:column;gap:4px;position:sticky;top:0;height:100vh;padding:18px 12px;background:var(--surface);border-right:1px solid var(--border)}
@@ -127,13 +127,13 @@ table.tbl{width:100%;border-collapse:collapse;font-size:13.5px}
 svg text{font-family:var(--font)}
 
 /* ---- sheet / modal ---- */
-.overlay{position:fixed;inset:0;z-index:100;background:rgba(2,6,23,.55);display:flex;align-items:flex-end;justify-content:center;animation:fade .15s}
+.overlay{position:fixed;inset:0;z-index:var(--z-modal);background:rgba(2,6,23,.55);display:flex;align-items:flex-end;justify-content:center;animation:fade .15s}
 .sheet{background:var(--surface);width:100%;max-width:560px;max-height:92vh;overflow:auto;border-radius:22px 22px 0 0;padding:18px 16px calc(18px + env(safe-area-inset-bottom));animation:up .2s}
 .sheet .grab{width:42px;height:4px;border-radius:9px;background:var(--border);margin:-6px auto 12px}
 .sheet header{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}
 @media (min-width:700px){.overlay{align-items:center}.sheet{border-radius:22px}}
 @keyframes up{from{transform:translateY(30px);opacity:0}to{transform:none;opacity:1}}@keyframes fade{from{opacity:0}to{opacity:1}}
-.toasts{position:fixed;left:0;right:0;top:12px;z-index:200;display:flex;flex-direction:column;align-items:center;gap:8px;pointer-events:none}
+.toasts{position:fixed;left:0;right:0;top:calc(12px + env(safe-area-inset-top));z-index:var(--z-toast);display:flex;flex-direction:column;align-items:center;gap:8px;pointer-events:none}
 .toast{pointer-events:auto;background:#0f172a;color:#fff;padding:11px 16px;border-radius:14px;box-shadow:var(--shadow);font-weight:500;max-width:90vw;animation:up .2s}
 .toast.err{background:#b91c1c}.toast.ok{background:#15803d}
 .spinner{width:22px;height:22px;border:3px solid var(--border);border-top-color:var(--primary);border-radius:50%;animation:spin .7s linear infinite;margin:30px auto}
@@ -218,5 +218,10 @@ input[type=time]{width:100%;padding:11px 12px;border-radius:12px;border:1px soli
 .dash{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:16px;align-items:start}
 .dash>.dash-wide{grid-column:1/-1}
 .table{border-collapse:collapse}.table th{text-align:left;font-size:12px;color:var(--muted);padding:4px 6px}.table td{padding:5px 6px;border-top:1px solid var(--border)}.table .n{text-align:right}
-.update-banner{position:fixed;left:12px;right:12px;bottom:calc(76px + env(safe-area-inset-bottom));z-index:300;display:flex;align-items:center;gap:10px;justify-content:space-between;padding:10px 14px;border-radius:14px;background:var(--surface);border:1px solid var(--primary);box-shadow:0 8px 28px rgba(0,0,0,.28)}
+.update-banner{position:fixed;left:12px;right:12px;bottom:calc(76px + env(safe-area-inset-bottom));z-index:var(--z-notice);display:flex;align-items:center;gap:10px;justify-content:space-between;padding:10px 14px;border-radius:14px;background:var(--surface);border:1px solid var(--primary);box-shadow:0 8px 28px rgba(0,0,0,.28)}
 @media (min-width:900px){.update-banner{left:auto;right:20px;bottom:20px;max-width:420px}}
+/* ---- layering (v2.2) ----
+   One documented scale. Page-level fixed UI (bottom nav, the + button, the 'new version' notice) sits BELOW an open dialog, so it can never paint over
+   a form that is scrolling inside the dialog. Only short-lived toasts are above the dialog, at the very top edge, and they ignore pointer input. */
+:root{--z-nav:30;--z-fab:31;--z-tip:50;--z-notice:60;--z-modal:100;--z-toast:200}
+.bottomnav{z-index:var(--z-nav)}.chart-tip{position:fixed;z-index:var(--z-tip);pointer-events:none;background:#0f172a;color:#fff;padding:6px 10px;border-radius:9px;font-size:12.5px;max-width:240px;display:none}
