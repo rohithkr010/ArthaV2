@@ -2,11 +2,15 @@ import { h, fmt, fmt0, addMonths, monthName, fdate, fdateShort, monthStart, mont
 import { get, put, qs } from '../api.js';
 import { state, cats } from '../state.js';
 import { donut, legend, bars, progress, PALETTE } from '../charts.js';
-import { skeletons, chip, empty, toast, fail } from '../ui.js';
+import { skeletons, chip, empty, toast, fail, sheet } from '../ui.js';
 import { openTxnForm, openRefundForm, pickStatementToPay, openTxnDetail } from '../forms.js';
 import { openStatementDetail } from './cards.js';
 import { openTodoForm } from './todos.js';
 import * as DC from '../core/dates.js';
+import { openNoteView, openNoteForm } from './notes.js';
+import { recordAsScheduled, modifyAndRecord, skipOccurrence } from './recurring.js';
+import { loadMeta } from '../state.js';
+import { put as putApi } from '../api.js';
 import { backupDue, backupSkippedToday, skipBackupToday, backupNow, getFolder, folderSupported } from '../backup.js';
 
 export function monthPicker(onChange) {
@@ -29,7 +33,7 @@ export async function render(root, ctx) {
     body.replaceChildren(skeletons(4));
     try { draw(body, await get('/dashboard' + qs({ month: state.month })), load, ctx); } catch (e) { if (!e.handled) body.replaceChildren(empty('⚠️', 'Could not load the dashboard', e.message)); }
   };
-  root.append(h('div', { class: 'row between wrap' }, h('div', null, h('h1', null, 'Hello, ' + (state.user?.displayName || '').split(' ')[0]), h('div', { class: 'muted small' }, 'Here is your money at a glance')), monthPicker(load)), body);
+  root.append(h('div', { class: 'row between wrap' }, h('div', null, h('h1', null, 'Hello, ' + (state.user?.displayName || '').split(' ')[0]), h('div', { class: 'muted small' }, 'Here is your money at a glance')), monthPicker(load)), h('div', { class: 'row', style: { justifyContent: 'flex-end' } }, h('button', { class: 'btn sm ghost', onclick: () => openCustomize(load) }, '\u2699 Customize dashboard')), body);
   await load();
 }
 
@@ -92,12 +96,31 @@ function draw(host, d, reload, ctx) {
   const ago = (r) => { const n = Math.abs(r.daysLeft); return r.level === 'overdue' ? (r.daysLeft === 0 ? 'Overdue today' : `Overdue by ${n} day${n === 1 ? '' : 's'}`) : r.daysLeft === 0 ? 'Due today' : r.daysLeft === 1 ? 'Due tomorrow' : `Due in ${n} days`; };
   const open = (r) => { if (r.kind === 'card') openStatementDetail(r.key, reload); else if (r.kind === 'todo') ctx.navigate('#/todos');
     else { get('/transactions/' + r.txnId).then((res) => { const t = res.transaction; openTxnForm({ type: 'expense', onSaved: reload, defaults: { amount: (t.amountPaise / 100).toFixed(2), categoryId: t.categoryId, subCategoryId: t.subCategoryId, paymentMethodId: t.paymentMethodId, description: t.description, billDueDate: DC.addMonths(t.billDueDate, 1) } }); }).catch(fail); } };
-  const rem = d.reminders?.length ? h('div', { class: 'card remind' }, h('div', { class: 'row between' }, h('h2', null, '🔔 Reminders'), chip(d.reminders.length + (d.reminders.length === 1 ? ' item' : ' items'), d.reminders.some((r) => r.level === 'overdue') ? 'overdue' : 'due')),
-    h('div', { class: 'list' }, d.reminders.map((r) => h('button', { class: 'item lvl-' + r.level, onclick: () => open(r) },
+  const remindCard = (list, title, hint) => list.length ? h('div', { class: 'card remind' }, h('div', { class: 'row between' }, h('h2', null, title), chip(list.length + (list.length === 1 ? ' item' : ' items'), list.some((r) => r.level === 'overdue') ? 'overdue' : 'due')),
+    h('div', { class: 'list' }, list.map((r) => h('button', { class: 'item lvl-' + r.level, onclick: () => open(r) },
       h('span', { class: 'avatar' }, r.kind === 'card' ? '💳' : r.kind === 'todo' ? '✅' : '🧾'),
       h('div', { class: 'grow' }, h('div', { class: 't' }, r.title), h('div', { class: 's' }, [r.kind === 'bill' ? r.sub : r.kind === 'todo' ? 'Task' : 'Credit card', fdate(r.date) + (r.time ? ' · ' + ftime(r.time) : '')].filter(Boolean).join(' · ')), h('div', { style: { marginTop: '4px' } }, chip(ago(r), r.level === 'overdue' ? 'overdue' : 'due'))),
       r.amountPaise != null ? h('div', { class: 'right' }, h('div', { class: 'amt t' }, fmt(r.amountPaise))) : null)),
-    h('div', { class: 'small muted' }, 'Tap a bill reminder to record this month’s payment (the next due date is suggested).'))) : null;
+    hint ? h('div', { class: 'small muted' }, hint) : null)) : null;
+  const rems = (d.reminders || []).filter((r) => r.kind !== 'todo'), todoRems = (d.reminders || []).filter((r) => r.kind === 'todo');
+  const rem = remindCard(rems, '🔔 Reminders', 'Tap a bill reminder to record this month’s payment (the next due date is suggested).');
+  const todoRem = remindCard(todoRems, '⏰ Task reminders', null);
+
+  // recurring transactions that are due (reminders only: the user records, modifies or skips each one)
+  const recurring = d.recurringDue?.length ? h('div', { class: 'card remind' }, h('div', { class: 'row between' }, h('h2', null, '🔁 Upcoming recurring'), h('a', { href: '#/recurring', class: 'small' }, 'Manage')),
+    h('div', { class: 'list' }, d.recurringDue.map((r) => h('div', { class: 'item lvl-' + r.level, style: { cursor: 'default', flexWrap: 'wrap' } },
+      h('div', { class: 'grow' }, h('div', { class: 't' }, r.name), h('div', { class: 's' }, `${cap(r.type)} · ${fdate(r.nextDate)}`), h('div', { style: { marginTop: '4px' } }, chip(ago({ level: r.level, daysLeft: DC.diffDays(r.nextDate, state.today) }), r.level === 'overdue' ? 'overdue' : 'due'))),
+      h('div', { class: 'right' }, h('div', { class: 'amt t' }, fmt(r.amountPaise))),
+      h('div', { class: 'row wrap', style: { width: '100%' } }, h('button', { class: 'btn sm primary', onclick: () => recordAsScheduled(r, reload) }, 'Record'), h('button', { class: 'btn sm', onclick: () => modifyAndRecord(r, reload) }, 'Modify'), h('button', { class: 'btn sm', onclick: () => skipOccurrence(r, reload) }, 'Skip')))))) : null;
+
+  const notes = d.pinnedNotes?.length ? h('div', { class: 'card' }, h('div', { class: 'row between' }, h('h2', null, '📌 Pinned notes'), h('a', { href: '#/notes', class: 'small' }, 'All notes')),
+    h('div', { class: 'stack sm' }, d.pinnedNotes.map((n) => h('div', { class: 'card flat stack sm' }, h('b', null, n.title), h('div', { class: 'small', style: { whiteSpace: 'pre-wrap', wordBreak: 'break-word', maxHeight: '4.5em', overflow: 'hidden' } }, n.content),
+      h('div', { class: 'row wrap' }, h('button', { class: 'btn sm', onclick: () => openNoteView(n, { onChanged: reload }) }, 'Open'), h('button', { class: 'btn sm', onclick: () => openNoteForm({ note: n, onSaved: reload }) }, '✎ Edit'),
+        h('button', { class: 'btn sm', onclick: async () => { try { await put(`/notes/${n.id}/pin`, { pinned: false }); toast('Unpinned'); reload(); } catch (e) { fail(e); } } }, 'Unpin')))))) : null;
+
+  const accountsCard = d.accounts && (d.accounts.rows.length || d.accounts.hasUnassigned) ? h('div', { class: 'card' }, h('div', { class: 'row between' }, h('h2', null, '🏦 Account balances'), h('a', { href: '#/accounts', class: 'small' }, 'Details')),
+    h('div', { class: 'list' }, [...d.accounts.rows.filter((r) => r.active !== false || r.balancePaise), ...(d.accounts.hasUnassigned ? [d.accounts.unassigned] : [])].map((r) => h('div', { class: 'row between', style: { padding: '6px 0', borderBottom: '1px solid var(--border)' } }, h('span', null, r.name), h('b', { class: 'amt ' + (r.balancePaise < 0 ? 'neg' : '') }, fmt(r.balancePaise)))),
+    h('div', { class: 'row between', style: { padding: '8px 0 0' } }, h('b', null, 'Total'), h('b', { class: 'amt' }, fmt(d.accounts.totalPaise))))) : null;
 
   const bk = backupDue() && !backupSkippedToday() ? h('div', { class: 'card remind' }, h('div', { class: 'row between' }, h('h2', null, '\uD83D\uDCBE Back up today\u2019s data'), chip('Not backed up today', 'due')),
     h('div', { class: 'small muted' }, folderSupported() ? 'Your data lives only on this device. Save a fresh backup to your Artha Backups folder (set it up once in App Settings).' : 'Your data lives only on this device. Save today\u2019s backup to Files / Drive or your Downloads folder.'),
@@ -107,17 +130,50 @@ function draw(host, d, reload, ctx) {
   const recent = h('div', { class: 'card' }, h('div', { class: 'row between' }, h('h2', null, 'Recent transactions'), h('a', { href: '#/transactions', class: 'small' }, 'See all')),
     d.recent.length ? h('div', { class: 'list' }, d.recent.map((t) => txnRow(t, () => openTxnDetail(t.id, reload)))) : empty('🧾', 'No transactions yet', 'Tap + to add your first expense.'));
 
-  host.replaceChildren(quick, rem, bk, grid, breakdown, h('div', { class: 'grid two' }, spend, daily), h('div', { class: 'grid two' }, bud, up), h('div', { class: 'grid two' }, todos, recent));
+  // ---- layout: every block is a section the user can show, hide and reorder (layout only: calculations are untouched) ----
+  const sections = { quick, reminders: rem, todoReminders: todoRem, recurring, notes, backup: bk, summary: grid, accounts: accountsCard, breakdown, spend, daily, budget: bud, cards: up, todos, recent };
+  const prefs = state.meta.settings.dashboard, hidden = new Set(prefs?.hidden || []);
+  const order = [...(prefs?.order || []), ...DEFAULT_ORDER.filter((id) => !(prefs?.order || []).includes(id))].filter((id) => DEFAULT_ORDER.includes(id));
+  const wide = new Set(['quick', 'reminders', 'todoReminders', 'recurring', 'backup', 'summary', 'breakdown']);
+  host.replaceChildren(h('div', { class: 'dash' }, ...order.filter((id) => !hidden.has(id) && sections[id]).map((id) => { const el = sections[id]; el.classList.add(wide.has(id) ? 'dash-wide' : 'dash-half'); return el; })));
+}
+
+export const DEFAULT_ORDER = ['quick', 'reminders', 'todoReminders', 'recurring', 'notes', 'backup', 'summary', 'accounts', 'breakdown', 'spend', 'daily', 'budget', 'cards', 'todos', 'recent'];
+export const SECTION_LABELS = { quick: 'Quick actions', reminders: 'Bill & card reminders', todoReminders: 'To-do reminders', recurring: 'Recurring transaction reminders', notes: 'Pinned notes', backup: 'Backup reminder', summary: 'Financial summary cards',
+  accounts: 'Account balances', breakdown: 'How balances are calculated', spend: 'Spending by category', daily: 'Daily spending', budget: 'Budget progress', cards: 'Upcoming card payments', todos: 'Today\u2019s pending tasks', recent: 'Recent transactions' };
+
+/** Show / hide / reorder dashboard sections. Layout only: balances and reports are never affected. */
+export function openCustomize(onDone) {
+  const prefs = state.meta.settings.dashboard;
+  let order = [...(prefs?.order || []), ...DEFAULT_ORDER.filter((id) => !(prefs?.order || []).includes(id))].filter((id) => DEFAULT_ORDER.includes(id)); const hidden = new Set(prefs?.hidden || []);
+  sheet('Customize dashboard', (close) => {
+    const list = h('div', { class: 'list' });
+    const draw = () => list.replaceChildren(...order.map((id, i) => h('div', { class: 'item', style: { cursor: 'default' } },
+      h('input', { type: 'checkbox', checked: !hidden.has(id), 'aria-label': 'Show ' + SECTION_LABELS[id], style: { width: '22px', height: '22px' }, onchange: (e) => { e.target.checked ? hidden.delete(id) : hidden.add(id); } }),
+      h('div', { class: 'grow' }, SECTION_LABELS[id]),
+      h('button', { class: 'btn sm ghost', 'aria-label': 'Move up', disabled: i === 0, onclick: () => { [order[i - 1], order[i]] = [order[i], order[i - 1]]; draw(); } }, '\u2191'),
+      h('button', { class: 'btn sm ghost', 'aria-label': 'Move down', disabled: i === order.length - 1, onclick: () => { [order[i + 1], order[i]] = [order[i], order[i + 1]]; draw(); } }, '\u2193'))));
+    draw();
+    const save = async (prefsBody) => { try { await putApi('/settings', { dashboard: prefsBody }); await loadMeta(); toast('Dashboard saved', 'ok'); close(); onDone?.(); } catch (e) { fail(e); } };
+    return h('div', { class: 'stack' }, h('div', { class: 'small muted' }, 'Tick the sections you want to see and use the arrows to reorder them. Sections with nothing to show stay hidden automatically.'), list,
+      h('div', { class: 'row' }, h('button', { class: 'btn primary grow', onclick: () => save({ order, hidden: [...hidden] }) }, 'Save'), h('button', { class: 'btn grow', onclick: () => save(null) }, 'Restore default')));
+  });
 }
 
 const qbtn = (ico, label, fn) => h('button', { class: 'btn', onclick: fn }, h('span', { class: 'ico' }, ico), label);
 
+/** "Google Pay › Axis Neo Credit Card" for a channel payment, otherwise just the method; flags historical payments with no funding source. */
+export function payLabel(t) {
+  if (t.cardName && t.paymentChannel && t.paymentChannel !== t.cardName) return t.paymentChannel + ' \u203A ' + t.cardName;
+  if (t.fundingSource && t.paymentChannel && t.fundingSource !== t.paymentChannel) return t.paymentChannel + ' \u203A ' + t.fundingSource;
+  return (t.cardName || t.paymentMethod) + (t.fundingUnresolved ? ' \u00B7 \u26A0 funding source?' : '');
+}
 export function txnRow(t, onclick) {
   const sign = t.type === 'income' || t.type === 'refund' ? '+' : t.type === 'expense' ? '−' : '';
   const color = t.type === 'income' || t.type === 'refund' ? 'pos' : '';
   const icon = t.type === 'income' ? '💰' : t.type === 'transfer' ? '⇄' : t.type === 'refund' ? '↩️' : t.categoryIcon || '🧾';
   const title = t.description || (t.type === 'income' ? t.source : t.subCategory || t.category) || cap(t.type);
-  const sub = t.type === 'income' ? `${t.source || 'Income'} · ${t.paymentMethod}` : t.type === 'transfer' ? `${t.paymentMethod} → ${t.toPaymentMethod}` : t.type === 'refund' ? `Refund · ${t.category}${t.subCategory ? ' › ' + t.subCategory : ''}` : `${t.category}${t.subCategory ? ' › ' + t.subCategory : ''} · ${t.cardName || t.paymentMethod}`;
+  const sub = t.type === 'income' ? `${t.source || 'Income'} · ${t.paymentMethod}` : t.type === 'transfer' ? `${t.paymentMethod} → ${t.toPaymentMethod}` : t.type === 'refund' ? `Refund · ${t.category}${t.subCategory ? ' › ' + t.subCategory : ''}` : `${t.category}${t.subCategory ? ' › ' + t.subCategory : ''} · ${payLabel(t)}`;
   return h('button', { class: 'item', onclick },
     h('span', { class: 'avatar', style: t.categoryColor ? { background: t.categoryColor + '26' } : null }, icon),
     h('div', { class: 'grow' }, h('div', { class: 't' }, title), h('div', { class: 's' }, `${fdateShort(t.date)} · ${sub}`)),

@@ -3,6 +3,7 @@
 // uses real WebAuthn (a platform authenticator) and verifies the authenticator's signature locally against the stored public key.
 // NOTE: without a server this is an app-level lock; the data itself sits in this browser's storage (protected by the device).
 import { fail, bad } from '../core/errors.js';
+import { wrapDek, unwrapDek, wrapDekPrf, unwrapDekPrf, Vault, VaultError } from './vault.js';
 
 export const MAX_FAILURES = 5, TIMEOUT_CHOICES = [15, 60, 300, 900, 1800], DEFAULT_TIMEOUT = 300, ITER = 210_000;
 const enc = new TextEncoder();
@@ -22,6 +23,7 @@ async function hash(secret, saltBytes, iterations = ITER) {
   return b64(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: saltBytes, iterations }, key, 256));
 }
 const norm = (s) => String(s ?? '').replace(/[-\s]/g, '').toUpperCase();
+const canon = (s) => norm(s).match(/.{1,4}/g)?.join('-') ?? '';       // XXXX-XXXX-XXXX-XXXX, however the user typed it
 export function newRecoveryCode() {
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; const r = crypto.getRandomValues(new Uint8Array(16));
   const chars = [...r].map((x) => alphabet[x % alphabet.length]);
@@ -51,7 +53,7 @@ export class Auth {
   status() {
     const state = this.resolve(false);
     return { setupRequired: !this.hasProfile(), demo: this.demo, registrationOpen: !this.hasProfile(), state, user: this.user(), localUser: true,
-      biometricAvailable: !!this.rec?.credentials?.length, lockTimeoutSeconds: this.timeoutSeconds(), pinLength: this.rec?.pinLength ?? null };
+      biometricAvailable: !!this.rec?.credentials?.length, lockTimeoutSeconds: this.timeoutSeconds(), pinLength: this.rec?.pinLength ?? null, encrypted: this.store.encrypted };
   }
 
   async register(username, displayName, pin, givenCode) {
@@ -63,6 +65,7 @@ export class Auth {
     const code = /^[A-Z2-9]{4}(-[A-Z2-9]{4}){3}$/.test(givenCode ?? '') ? givenCode : newRecoveryCode(), salt = crypto.getRandomValues(new Uint8Array(16)), rsalt = crypto.getRandomValues(new Uint8Array(16));
     const rec = { username, displayName: (displayName ?? '').trim().slice(0, 60) || username, salt: b64(salt), hash: await hash(pin, salt), iter: ITER, rsalt: b64(rsalt), rhash: await hash(norm(code), rsalt), failed: 0, lockedUntil: 0, credentials: [], pinLength: pin.length, createdAt: new Date().toISOString() };
     await this.store.mutate((d) => { d.auth = rec; });
+    if (!this.demo) await this.store.enableEncryption({ pin, recoveryCode: canon(code) });   // new accounts are encrypted from the very first record
     return { recoveryCode: code, seeded: false };
   }
 
@@ -81,25 +84,37 @@ export class Auth {
     return false;
   }
 
+  /** Unwraps the data key with the PIN and decrypts the stored data. A no-op when encryption is off or the data is already unlocked. */
+  async _unlockVaultWithPin(pin) {
+    const s = this.store; if (!s.vaultMeta || !s.locked) return;
+    try { await s.unlockWith(await Vault.from(await unwrapDek(s.vaultMeta.wrappers.pin, String(pin), 'pin'))); }
+    catch (e) { throw e instanceof VaultError ? fail(500, 'vault_error', 'The encrypted data could not be unlocked with this PIN. Use your recovery code to reset it.') : e; }
+  }
   async login(username, pin) {
     if (!this.hasProfile() || (username ?? '').trim() !== this.rec.username) { await hash(pin ?? '', new Uint8Array(16)); throw fail(401, 'invalid_credentials', 'Invalid username or PIN.'); }
     if (!(await this.verify(pin, false))) throw fail(401, 'invalid_credentials', 'Invalid username or PIN.');
+    await this._unlockVaultWithPin(pin);
     this.session = { state: 'active', lastActivity: this.clock.now() };
     return { user: this.user() };
   }
   async unlock(pin) {
     if (this.session.state === 'none') throw fail(401, 'auth_required', 'Please sign in.');
     if (!(await this.verify(pin, false))) throw fail(401, 'invalid_pin', 'Incorrect PIN.');
+    await this._unlockVaultWithPin(pin);
     this.session = { state: 'active', lastActivity: this.clock.now() };
   }
-  lock() { if (this.session.state === 'active') this.session.state = 'locked'; }
-  logout() { this.session = { state: 'none', lastActivity: 0 }; }
+  lock() { if (this.session.state === 'active') this.session.state = 'locked'; }          // the app is covered; the key stays in memory so unlocking is instant
+  logout() { this.session = { state: 'none', lastActivity: 0 }; this.store.lockVault(); }  // the key and the decrypted data leave memory
 
   async changePin(current, next) {
     const e = validatePin(next); if (e) throw bad(e);
     if (!(await this.verify(current, false))) throw fail(401, 'invalid_pin', 'Current PIN is incorrect.');
-    const salt = crypto.getRandomValues(new Uint8Array(16)), h = await hash(next, salt);
-    await this.store.mutate((d) => { Object.assign(d.auth, { salt: b64(salt), hash: h, iter: ITER, pinLength: next.length }); });
+    const salt = crypto.getRandomValues(new Uint8Array(16)), h = await hash(next, salt), rec = { ...this.rec, salt: b64(salt), hash: h, iter: ITER, pinLength: next.length };
+    if (this.store.vaultMeta && this.store.vault) {
+      // the new PIN wrapper and the new PIN hash are written in ONE transaction, so they can never disagree
+      const meta = { ...this.store.vaultMeta, wrappers: { ...this.store.vaultMeta.wrappers, pin: await wrapDek(this.store.vault.dekRaw, next, 'pin') } };
+      await this.store.commitAuthAndVault(rec, meta);
+    } else await this.store.mutate((d) => { d.auth = rec; });
   }
   /** Resets the PIN with the one-time recovery code, ends the session and issues a fresh recovery code. */
   async recover(username, code, newPin) {
@@ -108,8 +123,44 @@ export class Auth {
     if (!(await this.verify(code, true))) throw fail(401, 'invalid_credentials', 'Invalid username or recovery code.');
     const salt = crypto.getRandomValues(new Uint8Array(16)), rsalt = crypto.getRandomValues(new Uint8Array(16)), fresh = newRecoveryCode();
     const [h, rh] = [await hash(newPin, salt), await hash(norm(fresh), rsalt)];
-    await this.store.mutate((d) => { Object.assign(d.auth, { salt: b64(salt), hash: h, iter: ITER, rsalt: b64(rsalt), rhash: rh, pinLength: newPin.length }); });
+    const rec = { ...this.rec, salt: b64(salt), hash: h, iter: ITER, rsalt: b64(rsalt), rhash: rh, pinLength: newPin.length };
+    if (this.store.vaultMeta) {
+      let dekRaw; try { dekRaw = await unwrapDek(this.store.vaultMeta.wrappers.recovery, canon(code), 'recovery'); } catch { throw fail(401, 'invalid_credentials', 'Invalid username or recovery code.'); }
+      const meta = { ...this.store.vaultMeta, wrappers: { ...this.store.vaultMeta.wrappers, pin: await wrapDek(dekRaw, newPin, 'pin'), recovery: await wrapDek(dekRaw, canon(fresh), 'recovery') } };
+      for (const c of rec.credentials || []) delete c.prf;     // authenticator wrappers belonged to the old session; biometric unlock is re-registered after the reset
+      await this.store.commitAuthAndVault(rec, meta);
+    } else await this.store.mutate((d) => { d.auth = rec; });
     this.logout(); return { recoveryCode: fresh };
+  }
+
+  // ---------- encryption at rest ----------
+  /** Step 1 of turning encryption on for an existing account: a NEW recovery code is created (and must be saved) because the old one cannot be used to wrap the key. */
+  async prepareEncryption() {
+    if (this.session.state !== 'active') throw fail(423, 'locked', 'Unlock the app first.');
+    if (this.store.vaultMeta) throw bad('Encryption is already on.', 'already');
+    return { recoveryCode: newRecoveryCode() };
+  }
+  /** Step 2: verifies the PIN, then encrypts all stored data (verified before anything plaintext is replaced). */
+  async enableEncryption(pin, code) {
+    if (this.session.state !== 'active') throw fail(423, 'locked', 'Unlock the app first.');
+    if (!/^[A-Z2-9]{4}(-[A-Z2-9]{4}){3}$/.test(code ?? '')) throw bad('Missing recovery code.');
+    if (!(await this.verify(pin, false))) throw fail(401, 'invalid_pin', 'Incorrect PIN.');
+    const rsalt = crypto.getRandomValues(new Uint8Array(16)), rec = { ...this.rec, rsalt: b64(rsalt), rhash: await hash(norm(code), rsalt) };
+    await this.store.enableEncryption({ pin, recoveryCode: canon(code), authAfter: rec });
+    return { ok: true };
+  }
+  /** Issues a new recovery code (the old one stops working). With encryption on, the key wrapper is replaced atomically with the new code hash. */
+  async regenerateRecoveryCode(pin) {
+    if (this.session.state !== 'active') throw fail(423, 'locked', 'Unlock the app first.');
+    if (!(await this.verify(pin, false))) throw fail(401, 'invalid_pin', 'Incorrect PIN.');
+    const code = newRecoveryCode(), rsalt = crypto.getRandomValues(new Uint8Array(16)), rec = { ...this.rec, rsalt: b64(rsalt), rhash: await hash(norm(code), rsalt) };
+    if (this.store.vaultMeta && this.store.vault) await this.store.commitAuthAndVault(rec, { ...this.store.vaultMeta, wrappers: { ...this.store.vaultMeta.wrappers, recovery: await wrapDek(this.store.vault.dekRaw, canon(code), 'recovery') } });
+    else await this.store.mutate((d) => { d.auth = rec; });
+    return { recoveryCode: code };
+  }
+  encryptionStatus() {
+    const m = this.store.vaultMeta;
+    return { enabled: !!m, cipher: m?.cipher ?? null, kdf: m ? `${m.kdf.name}, ${m.kdf.iterations.toLocaleString('en-IN')} iterations` : null, createdAt: m?.createdAt ?? null, hardwareBacked: !!this.rec?.credentials?.some((c) => c.prf) };
   }
   /** Demo seeding only: creates the profile without the interactive flow. */
   async createDirect(username, displayName, pin) {
@@ -133,14 +184,32 @@ export class Auth {
     if (cd.type !== 'webauthn.create' || cd.challenge !== b64u(challenge) || cd.origin !== location.origin) throw bad('Biometric registration could not be verified.');
     const pk = cred.response.getPublicKey?.(), alg = cred.response.getPublicKeyAlgorithm?.();
     if (!pk || (alg !== -7 && alg !== -257)) throw bad('This device returned an unsupported biometric key type.');
-    await this.store.mutate((d) => { d.auth.credentials.push({ id: b64u(cred.rawId), name: (name || 'This device').slice(0, 40), publicKey: b64(pk), alg, createdAt: new Date().toISOString() }); });
+    const credId = b64u(cred.rawId);
+    await this.store.mutate((d) => { d.auth.credentials.push({ id: credId, name: (name || 'This device').slice(0, 40), publicKey: b64(pk), alg, createdAt: new Date().toISOString() }); });
+    return { hardwareKey: await this._enrollPrf(credId) };
+  }
+  /**
+   * If the authenticator supports the WebAuthn PRF extension, the data key is ALSO wrapped under a secret that only this authenticator can produce
+   * (hardware-bound, needs the fingerprint / face). That lets biometric unlock open the encrypted data after an app restart without the PIN.
+   * Authenticators without PRF still unlock the lock screen, but the PIN is needed once after each restart (documented limitation).
+   */
+  async _enrollPrf(credId) {
+    if (!this.store.vaultMeta || !this.store.vault) return false;
+    try {
+      const salt = crypto.getRandomValues(new Uint8Array(32)), challenge = crypto.getRandomValues(new Uint8Array(32));
+      const a = await navigator.credentials.get({ publicKey: { challenge, rpId: location.hostname, userVerification: 'required', timeout: 60000, allowCredentials: [{ type: 'public-key', id: unb64u(credId) }], extensions: { prf: { eval: { first: salt } } } } });
+      const out = a.getClientExtensionResults?.().prf?.results?.first; if (!out) return false;
+      const w = { salt: b64(salt), ...(await wrapDekPrf(this.store.vault.dekRaw, new Uint8Array(out))) };
+      await this.store.mutate((d) => { const c = d.auth.credentials.find((x) => x.id === credId); if (c) c.prf = w; }); return true;
+    } catch { return false; }
   }
 
   async unlockWithBiometric() {
     const r = this.rec; if (!r?.credentials?.length) throw bad('Biometric unlock is not set up.', 'no_credentials');
     if (r.lockedUntil > this.clock.now()) throw fail(429, 'pin_locked', 'Too many wrong attempts. Try again later.');
     const challenge = crypto.getRandomValues(new Uint8Array(32));
-    const a = await navigator.credentials.get({ publicKey: { challenge, rpId: location.hostname, userVerification: 'required', timeout: 60000, allowCredentials: r.credentials.map((c) => ({ type: 'public-key', id: unb64u(c.id) })) } });
+    const prfCreds = r.credentials.filter((c) => c.prf), extensions = prfCreds.length ? { prf: { evalByCredential: Object.fromEntries(prfCreds.map((c) => [c.id, { first: unb64(c.prf.salt) }])) } } : undefined;
+    const a = await navigator.credentials.get({ publicKey: { challenge, rpId: location.hostname, userVerification: 'required', timeout: 60000, allowCredentials: r.credentials.map((c) => ({ type: 'public-key', id: unb64u(c.id) })), ...(extensions ? { extensions } : {}) } });
     const cred = r.credentials.find((c) => c.id === b64u(a.rawId)); if (!cred) throw fail(401, 'invalid_credential', 'Unknown biometric credential.');
     const cd = JSON.parse(new TextDecoder().decode(a.response.clientDataJSON));
     if (cd.type !== 'webauthn.get' || cd.challenge !== b64u(challenge) || cd.origin !== location.origin) throw fail(401, 'webauthn_failed', 'Biometric check failed.');
@@ -158,6 +227,11 @@ export class Auth {
       ok = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, a.response.signature, signed);
     }
     if (!ok) throw fail(401, 'webauthn_failed', 'Biometric signature could not be verified.');
+    if (this.store.locked) {      // fresh start with encrypted data: only a hardware-bound (PRF) secret can open it without the PIN
+      const out = cred.prf ? a.getClientExtensionResults?.().prf?.results?.first : null;
+      if (!out) throw fail(401, 'needs_pin', 'Your data is encrypted. Enter your PIN once after restarting Artha; fingerprint unlock works again after that.');
+      try { await this.store.unlockWith(await Vault.from(await unwrapDekPrf(cred.prf, new Uint8Array(out)))); } catch (e) { throw e instanceof VaultError ? fail(401, 'needs_pin', 'The biometric key could not open your data. Use your PIN.') : e; }
+    }
     this.session = { state: 'active', lastActivity: this.clock.now() };
   }
 }

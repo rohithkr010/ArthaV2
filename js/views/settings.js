@@ -2,12 +2,14 @@ import { h, toPaise, rupeesStr, monthName } from '../util.js';
 import { get, post, put, del } from '../api.js';
 import { state, loadMeta, applyTheme } from '../state.js';
 import { field, options, toast, fail, confirmDialog, sheet, segmented } from '../ui.js';
-import { registerBiometric, biometricSupported } from '../webauthn.js';
+import { registerBiometric, biometricSupported, reRegisterBiometric } from '../webauthn.js';
 import { lockNow } from '../app.js';
 import { ctx } from '../local/app.js';
 import { deleteDatabase } from '../local/store.js';
-import { exportBackup, restoreBackup, folderSupported, getFolder, chooseBackupFolder, clearFolder, backupNow, lastBackupDate, FILE_LATEST } from '../backup.js';
-import { fdate } from '../util.js';
+import { exportBackup, restoreBackup, folderSupported, getFolder, chooseBackupFolder, clearFolder, backupNow, lastBackupAt, FILE_LATEST, exportEncryptedBackup, hasBackupPassphrase, setBackupPassphrase, clearBackupPassphrase } from '../backup.js';
+import { fdatetime } from '../util.js';
+import { openAuditLog } from './audit.js';
+import { openEnableEncryption, openRegenerateRecovery } from './encryption.js';
 
 export async function render(root) {
   const m = state.meta, s = m.settings;
@@ -28,8 +30,10 @@ export async function render(root) {
     const supported = await biometricSupported();
     bioBox.replaceChildren(
       creds.length ? h('div', { class: 'list' }, creds.map((c) => h('div', { class: 'row between', style: { padding: '8px 0' } }, h('span', null, '🔐 ' + c.name), h('button', { class: 'btn sm danger', onclick: async () => { if (await confirmDialog(`Remove biometric unlock for “${c.name}”?`, { danger: true, okLabel: 'Remove' })) { await del('/auth/webauthn/' + c.id); drawBio(); } } }, 'Remove')))) : h('div', { class: 'muted small' }, 'No biometric unlock set up.'),
-      supported ? h('button', { class: 'btn', onclick: async (e) => { e.currentTarget.disabled = true; try { await registerBiometric(navigator.platform || 'This device'); toast('Biometric unlock enabled', 'ok'); } catch (er) { toast(er.name === 'NotAllowedError' ? 'Biometric setup was cancelled' : er.message, 'err'); } drawBio(); } }, '+ Set up fingerprint / face unlock')
-        : h('div', { class: 'alert warn' }, 'This device or browser has no platform authenticator (fingerprint, face or device screen lock), or the page is not served over HTTPS. PIN unlock is always available.'));
+      ...(supported ? [h('button', { class: 'btn', onclick: async (e) => { e.currentTarget.disabled = true; try { await registerBiometric(navigator.platform || 'This device'); toast('Biometric unlock enabled', 'ok'); } catch (er) { toast(er.message, er.code === 'cancelled' ? '' : 'err'); } drawBio(); } }, creds.length ? '+ Add another device' : '+ Set up fingerprint / face unlock'),
+      supported && creds.length ? h('button', { class: 'btn ghost', onclick: async (e) => { e.currentTarget.disabled = true; try { await reRegisterBiometric(navigator.platform || 'This device'); toast('Biometric unlock registered again', 'ok'); } catch (er) { toast(er.message, er.code === 'cancelled' ? '' : 'err'); } drawBio(); } }, 'Re-register (use if unlock stopped working)') : null,
+      h('div', { class: 'small muted' }, 'Your PIN always works as a fallback. Biometric unlock stays on until you remove it here; you do not need to register again after each sign-in.')]
+        : [h('div', { class: 'alert warn' }, 'This device or browser has no platform authenticator (fingerprint, face or device screen lock), or the page is not served over HTTPS. PIN unlock is always available.')]));
   }
   drawBio();
 
@@ -47,8 +51,9 @@ export async function render(root) {
     section('Appearance', theme),
     section('Security & screen lock',
       h('div', { class: 'small muted' }, 'Artha asks for your PIN every time it opens and after the time below. Your data stays on this device and is never sent anywhere.'),
-      field('Lock after inactivity / when away for', timeout), h('div', { class: 'row wrap' }, h('button', { class: 'btn', onclick: lockNow }, '🔒 Lock now'), h('button', { class: 'btn', onclick: changePin }, 'Change PIN')),
+      h('div', { class: 'small' }, ctx.auth.rec?.pinLength ? ('\u2705 Automatic PIN sign-in is on (' + ctx.auth.rec.pinLength + ' digits).') : '\u2139\uFE0F Automatic PIN sign-in is off until you sign in once with the \u2713 button (biometric unlock does not count)'), field('Lock after inactivity / when away for', timeout), h('div', { class: 'row wrap' }, h('button', { class: 'btn', onclick: lockNow }, '🔒 Lock now'), h('button', { class: 'btn', onclick: changePin }, 'Change PIN')),
       h('h3', null, 'Biometric unlock'), bioBox),
+    encryptionSection(section),
     section('Opening balance', h('div', { class: 'small muted' }, 'The cash you had at the start of the effective month. Each later month automatically starts from the previous month’s actual closing balance.'),
       h('div', { class: 'form-grid' }, field('Amount (₹)', amt), field('Effective from', eff)),
       h('button', { class: 'btn primary', onclick: async (e) => { const p = toPaise(amt.value.replace('-', '')); const neg = amt.value.trim().startsWith('-'); if (p == null || !eff.value) return toast('Enter a valid amount and month', 'err'); e.currentTarget.disabled = true; try { await put('/opening-balance', { amountPaise: neg ? -p : p, effectiveMonth: eff.value }); await loadMeta(); msg('Opening balance saved'); } catch (er) { fail(er); } e.currentTarget.disabled = false; } }, 'Save opening balance')),
@@ -59,7 +64,7 @@ export async function render(root) {
     backupFolderSection(section),
     section('Your data & backup',
       h('div', { class: 'alert warn' }, 'Your data lives only on this device (inside this browser\u2019s storage). Clearing site data, uninstalling the browser or losing the phone deletes it, so export a backup regularly and keep it somewhere safe. A backup file is not encrypted.'),
-      h('div', { class: 'row wrap' }, h('button', { class: 'btn', onclick: exportBackup }, '\u2B07 Export backup'), h('button', { class: 'btn', onclick: restoreBackup }, '\u2B06 Restore from backup'), h('button', { class: 'btn danger', onclick: eraseAll }, 'Delete all data'))),
+      h('div', { class: 'row wrap' }, h('button', { class: 'btn ghost', onclick: openAuditLog }, '\uD83D\uDD52 Audit history'), h('button', { class: 'btn', onclick: exportBackup }, '\u2B07 Export backup'), h('button', { class: 'btn', onclick: restoreBackup }, '\u2B06 Restore from backup'), h('button', { class: 'btn danger', onclick: eraseAll }, 'Delete all data'))),
     section('App version', versionLine(), h('button', { class: 'btn', onclick: checkForUpdates }, '\u21BB Check for updates')),
     section('App', install, h('button', { class: 'btn danger', onclick: async () => { await post('/auth/logout'); location.reload(); } }, 'Sign out')));
 }
@@ -85,15 +90,16 @@ async function eraseAll() {
 function backupFolderSection(section) {
   const status = h('div', { class: 'small muted' }), actions = h('div', { class: 'row wrap' });
   const draw = async () => {
-    const dir = folderSupported() ? await getFolder() : null, last = lastBackupDate();
+    const dir = folderSupported() ? await getFolder() : null, last = lastBackupAt(), encrypted = await hasBackupPassphrase();
     status.textContent = folderSupported()
       ? (dir ? `Backups go to the folder \u201C${dir.name}\u201D (file ${FILE_LATEST}). It is refreshed automatically the first time you sign in each day.` : 'No backup folder chosen yet. Pick one and Artha will keep a backup file there, refreshed on your first sign-in every day.')
       : 'This browser cannot write to a folder by itself. Artha will remind you once a day on the dashboard; the backup goes to your Files / Drive (share sheet) or Downloads folder.';
-    status.append(h('div', { style: { marginTop: '4px' } }, last ? 'Last backup: ' + fdate(last) : 'No backup made yet.'));
+    status.append(h('div', { style: { marginTop: '4px' } }, last ? 'Last successful backup: ' + fdatetime(last) : 'No backup made yet.'), h('div', { class: 'small', style: { marginTop: '2px' } }, encrypted ? '\uD83D\uDD12 Backups are encrypted with your backup passphrase.' : 'Backups are not encrypted. Set a backup passphrase below to lock them.'));
     actions.replaceChildren(
       folderSupported() ? h('button', { class: 'btn', onclick: async () => { try { await chooseBackupFolder(); toast('Backup folder set', 'ok'); await backupNow(); draw(); } catch (e) { if (e?.name !== 'AbortError') toast(e.message || 'Could not use that folder', 'err'); } } }, dir ? '\uD83D\uDCC1 Change folder' : '\uD83D\uDCC1 Choose backup folder') : null,
       h('button', { class: 'btn primary', onclick: async () => { try { await backupNow(); draw(); } catch (e) { toast(e.message || 'Backup failed', 'err'); } } }, 'Back up now'),
-      dir ? h('button', { class: 'btn ghost', onclick: async () => { await clearFolder(); draw(); } }, 'Stop using folder') : null);
+      dir ? h('button', { class: 'btn ghost', onclick: async () => { await clearFolder(); draw(); } }, 'Stop using folder') : null,
+      h('button', { class: 'btn', onclick: () => backupPassphraseSheet(encrypted, draw) }, encrypted ? '\uD83D\uDD12 Change / remove backup passphrase' : '\uD83D\uDD12 Set backup passphrase'));
   };
   draw();
   return section('Backup folder & daily backup', status, actions);
@@ -113,4 +119,30 @@ async function checkForUpdates() {
     for (const k of await caches.keys()) await caches.delete(k);
   } catch { /* offline: nothing to update */ }
   location.reload();
+}
+function backupPassphraseSheet(has, done) {
+  sheet('Backup passphrase', (close) => {
+    const p1 = h('input', { type: 'password', autocomplete: 'new-password', placeholder: 'At least 8 characters' }), p2 = h('input', { type: 'password', autocomplete: 'new-password', placeholder: 'Repeat passphrase' }), msg = h('div', { class: 'alert err hidden', role: 'alert' });
+    return h('div', { class: 'stack' }, h('div', { class: 'alert warn' }, 'With a passphrase set, every backup file (manual, shared and the daily folder backup) is encrypted with AES-256-GCM. Artha does not keep the passphrase: restoring on another device needs it, and a forgotten passphrase cannot be recovered.'),
+      field('New passphrase', p1), field('Repeat passphrase', p2), msg,
+      h('button', { class: 'btn primary block', onclick: async (e) => {
+        if (p1.value !== p2.value) { msg.textContent = 'The passphrases do not match.'; msg.classList.remove('hidden'); return; }
+        e.currentTarget.disabled = true;
+        try { await setBackupPassphrase(p1.value); toast('Backups will now be encrypted', 'ok'); close(); done?.(); } catch (er) { msg.textContent = er.message; msg.classList.remove('hidden'); e.currentTarget.disabled = false; }
+      } }, 'Save passphrase'),
+      has ? h('button', { class: 'btn danger block', onclick: async () => { await clearBackupPassphrase(); toast('Backups are no longer encrypted'); close(); done?.(); } }, 'Remove encryption from new backups') : null,
+      h('button', { class: 'btn block', onclick: () => { close(); exportEncryptedBackup(); } }, 'Or: one-off encrypted export with a passphrase'));
+  });
+}
+// ---------- data encryption ----------
+function encryptionSection(section) {
+  const st = ctx.auth.encryptionStatus(), box = h('div', { class: 'stack sm' });
+  if (ctx.demo) box.append(h('div', { class: 'small muted' }, 'Demo data is not encrypted.'));
+  else if (st.enabled) {
+    box.append(h('div', null, '\uD83D\uDD12 Your data is encrypted on this device with ', h('b', null, st.cipher), '.'),
+      h('div', { class: 'small muted' }, `Key protection: PIN and recovery code (${st.kdf}).${st.hardwareBacked ? ' Biometric key: hardware-bound (WebAuthn PRF).' : ' Fingerprint unlock opens the lock screen; after a restart enter your PIN once (this device/browser does not offer a hardware-bound key).'}`),
+      h('div', { class: 'small muted' }, 'Backups are separate files: set a backup passphrase below to encrypt them too.'),
+      h('button', { class: 'btn', onclick: openRegenerateRecovery }, '\uD83D\uDD11 Create a new recovery code'));
+  } else box.append(h('div', { class: 'alert warn' }, 'Your stored data is not encrypted. Anyone who can read this browser\u2019s storage could read it.'), h('button', { class: 'btn primary', onclick: () => openEnableEncryption(() => location.reload()) }, '\uD83D\uDD12 Encrypt my data'));
+  return section('Data encryption', box);
 }

@@ -28,10 +28,17 @@ export async function seedDemo(ctx) {
     const cardPm = (id) => s.paymentMethods.find((p) => p.cardId === id).id;
     const [pHdfc, pAxis, pSbi] = [cardPm(hdfc), cardPm(axis), cardPm(sbi)];
     const [cash, upi, bank] = [pm('Cash'), pm('Google Pay'), pm('Personal Bank Account')];
+    // a second bank account, a debit card linked to it, a Tap & Pay channel, and per-account opening balances (allocations of the 25,000 opening balance)
+    const savings = F.savePaymentMethod(store, d, null, { name: 'Savings Account', type: 'bank', bank: 'SBI', openingPaise: 5_000_00 });
+    const debit = F.savePaymentMethod(store, d, null, { name: 'HDFC Debit Card', type: 'debit_card', bank: 'HDFC Bank', linkedAccountId: bank });
+    const tap = F.savePaymentMethod(store, d, null, { name: 'Google Wallet Tap & Pay', type: 'tap_pay' });
+    F.setAccountOpening(d, bank, 15_000_00); F.setAccountOpening(d, cash, 2_000_00);
     let n = 0;
     const add = (date, type, paise, description, o = {}) => {
       if (date > today) return 0; // never create future-dated demo records
-      return F.saveTxn(store, d, null, { type, date, amountPaise: paise, description, categoryId: o.cat ?? null, subCategoryId: o.sub ?? null, paymentMethodId: o.pm ?? null, toPaymentMethodId: o.to ?? null,
+      // UPI / Tap & Pay payments are funded by a bank account unless a card is given
+      const funding = o.funding ?? (o.pm === upi || o.pm === tap ? bank : null);
+      return F.saveTxn(store, d, null, { type, date, amountPaise: paise, description, categoryId: o.cat ?? null, subCategoryId: o.sub ?? null, paymentMethodId: o.pm ?? null, fundingSourceId: funding, toPaymentMethodId: o.to ?? null,
         source: o.source ?? null, notes: o.notes ?? null, linkedTxnId: o.link ?? null, billDueDate: o.billDue ?? null, clientRequestId: 'demo-' + (++n) }).id;
     };
     const exp = (date, paise, desc, c, sb, pmid, notes) => add(date, TX.expense, paise, desc, { cat: cat(c), sub: sub(c, sb), pm: pmid, notes });
@@ -42,7 +49,7 @@ export async function seedDemo(ctx) {
       add(day(1), TX.income, 85_000_00, 'Monthly salary', { pm: bank, source: 'Salary' });
       add(day(12), TX.income, m % 2 === 0 ? 12_500_00 : 8_000_00, 'Freelance project', { pm: bank, source: 'Freelance' });
       if (m % 2 === 1) add(day(18), TX.income, 1_240_00, 'Savings interest', { pm: bank, source: 'Interest' });
-      add(day(3), TX.transfer, 5_000_00, 'Cash withdrawal', { pm: bank, to: cash });
+      add(day(3), TX.transfer, 5_000_00, 'Move to savings', { pm: bank, to: savings });
 
       exp(day(2), 14_000_00, 'House rent', 'Others', 'Miscellaneous', bank, 'Paid via bank transfer');
       exp(day(5), R(900, 1800), 'Electricity bill', 'Utilities', 'Electricity', upi);
@@ -73,13 +80,17 @@ export async function seedDemo(ctx) {
       if (m === 2) refundTargets.push([amazon, day(14), 1_200_00, true]); // partial card refund
       if (m === 3) refundTargets.push([amazon, day(12), 900_00, true]);
     }
+    // examples of the new payment model: UPI paid from a credit card, Tap & Pay from a debit card, and one historical UPI payment that still needs a funding source
+    exp(D.addDays(today, -6), 1_500_00, 'Swiggy via Google Pay (credit card)', 'Food', 'Swiggy', upi); d.txns[d.txns.length - 1].fundingSourceId = pHdfc;
+    exp(D.addDays(today, -4), 640_00, 'Cafe tap & pay (debit card)', 'Food', 'Restaurants', tap); d.txns[d.txns.length - 1].fundingSourceId = debit;
+    exp(D.addDays(today, -3), 420_00, 'Old UPI payment (funding source unknown)', 'Others', 'Miscellaneous', upi); d.txns[d.txns.length - 1].fundingSourceId = null;
     // recurring bills with an optional next due date (these drive the dashboard reminders)
     add(D.addDays(today, -27), TX.expense, 12_500_00, 'Home loan EMI', { cat: cat('Financial'), sub: sub('Financial', 'EMI'), pm: bank, billDue: D.addDays(today, 3) });
     add(D.addDays(today, -35), TX.expense, 5_000_00, 'Mutual fund SIP', { cat: cat('Financial'), sub: sub('Financial', 'Investments'), pm: bank, billDue: D.addDays(today, -2) });
     s = F.snap(d);
     for (const [id, date, paise, isCard] of refundTargets) {
       const o = s.txById.get(id); if (!o || date > today || date < o.date) continue;
-      add(date, TX.refund, Math.min(paise, Math.floor(o.amountPaise / 2)), 'Refund', { link: id, pm: isCard ? null : upi });
+      add(date, TX.refund, Math.min(paise, Math.floor(o.amountPaise / 2)), 'Refund', { link: id, pm: isCard ? null : bank });
     }
     for (const month of [thisMonth, D.addMonths(thisMonth, -1)]) {
       const key = D.monthKey(month);

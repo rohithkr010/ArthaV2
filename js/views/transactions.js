@@ -1,4 +1,6 @@
 import { h, fmt, fdate, weekday, debounce, monthStart, monthEnd, cap, dateInput } from '../util.js';
+import { openReconcile } from './accounts.js';
+import { openAuditLog } from './audit.js';
 import { get, qs } from '../api.js';
 import { state, cats, subsOf, pms } from '../state.js';
 import { options, skeletons, empty, fail } from '../ui.js';
@@ -52,7 +54,10 @@ export async function render(root) {
   from.addEventListener('change', () => { f.from = from.value; load(); }); to.addEventListener('change', () => { f.to = to.value; load(); });
   sort.addEventListener('change', () => { [f.sort, f.dir] = sort.value.split(':'); load(); });
 
-  root.append(h('div', { class: 'row between' }, h('h1', null, 'Transactions'), h('div', { class: 'row' }, h('button', { class: 'btn', onclick: () => openTxnForm({ type: 'transfer', onSaved: () => load() }) }, '⇄ Transfer'), h('button', { class: 'btn primary', onclick: () => openTxnForm({ onSaved: () => load() }) }, '+ Income / Expense'))),
-    h('div', { class: 'card stack sm' }, q, h('div', { class: 'grid', style: { gridTemplateColumns: 'repeat(auto-fit,minmax(150px,1fr))' } }, type, cat, sub, pm, from, to, sort), h('div', { class: 'row' }, totals, h('span', { class: 'grow' }), h('button', { class: 'btn sm ghost', onclick: clearFilters }, 'Clear'))), list);
+  const recon = h('div');
+  const checkRecon = () => get('/funding/unresolved').then((rows) => recon.replaceChildren(rows.length ? h('div', { class: 'alert warn' }, h('div', null, `\u26A0 ${rows.length} UPI / Tap & Pay payment${rows.length === 1 ? '' : 's'} recorded before funding sources existed ${rows.length === 1 ? 'has' : 'have'} no funding source.`), h('button', { class: 'btn sm', style: { marginTop: '8px' }, onclick: () => openReconcile(checkRecon) }, 'Reconcile')) : '')).catch(() => {});
+  checkRecon();
+  root.append(h('div', { class: 'row between' }, h('h1', null, 'Transactions'), h('div', { class: 'row wrap' }, h('button', { class: 'btn ghost', onclick: openAuditLog }, '\uD83D\uDD52 History'), h('button', { class: 'btn', onclick: () => openTxnForm({ type: 'transfer', onSaved: () => load() }) }, '⇄ Transfer'), h('button', { class: 'btn primary', onclick: () => openTxnForm({ onSaved: () => load() }) }, '+ Income / Expense'))),
+    recon, h('div', { class: 'card stack sm' }, q, h('div', { class: 'grid', style: { gridTemplateColumns: 'repeat(auto-fit,minmax(150px,1fr))' } }, type, cat, sub, pm, from, to, sort), h('div', { class: 'row' }, totals, h('span', { class: 'grow' }), h('button', { class: 'btn sm ghost', onclick: clearFilters }, 'Clear'))), list);
   await load();
 }

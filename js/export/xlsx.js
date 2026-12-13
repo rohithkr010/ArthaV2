@@ -39,7 +39,7 @@ export async function buildXlsx(r, s, kind = 'complete') {
   summarySheet(wb, used, r);
   if (kind === 'detailed' || kind === 'complete') { transactionSheet(wb, used, r); refundSheet(wb, used, r); cardPaymentSheet(wb, used, r); }
   if (kind === 'complete') {
-    categorySheet(wb, used, r); subCategorySheet(wb, used, r); cardDuesSheet(wb, used, r); incomeSheet(wb, used, r); methodSheet(wb, used, r); budgetSheet(wb, used, r); cashFlowSheet(wb, used, r);
+    categorySheet(wb, used, r); subCategorySheet(wb, used, r); cardDuesSheet(wb, used, r); incomeSheet(wb, used, r); methodSheet(wb, used, r); fundingSheet(wb, used, r); accountSheet(wb, used, r); budgetSheet(wb, used, r); cashFlowSheet(wb, used, r);
     // one worksheet per category, generated dynamically from the category master (categories that have transactions in range)
     for (const c of sortBy(s.categories, (x) => x.sortOrder, (x) => x.name)) categoryDetailSheet(wb, used, r, c);
   }
@@ -144,24 +144,46 @@ function categoryDetailSheet(wb, used, r, cat) {
 }
 
 function transactionSheet(wb, used, r) {
-  const ws = newSheet(wb, used, 'Transaction Details', 'Transaction Details', r, [['Transaction ID', 14], ['Transaction Date', 15], ['Transaction Type', 14], ['Category', 18], ['Sub-category', 18], ['Description', 36], ['Payment Method', 22], ['Credit Card Name', 20], ['Transaction Amount', 18], ['Linked Transaction ID', 14], ['Credit Card Statement Date', 16], ['Credit Card Payment Due Date', 16], ['Payment Status', 20], ['Notes', 30]]);
+  const ws = newSheet(wb, used, 'Transaction Details', 'Transaction Details', r, [['Transaction ID', 14], ['Transaction Date', 15], ['Transaction Type', 14], ['Category', 18], ['Sub-category', 18], ['Description', 36], ['Payment Channel', 22], ['Funding Source', 24], ['Credit Card Name', 20], ['Transaction Amount', 18], ['Linked Transaction ID', 14], ['Credit Card Statement Date', 16], ['Credit Card Payment Due Date', 16], ['Payment Status', 20], ['Notes', 30]]);
   let row = ws.row; const first = row;
   for (const t of r.transactions) {
-    ws.set(row, 1, t.id); dat(ws, row, 2, t.date); ws.set(row, 3, t.type); ws.set(row, 4, t.category); ws.set(row, 5, t.subCategory); ws.set(row, 6, t.description); ws.set(row, 7, t.paymentMethod); ws.set(row, 8, t.creditCard);
-    cur(ws, row, 9, t.amountPaise); if (t.linkedTxnId != null) ws.set(row, 10, t.linkedTxnId); dat(ws, row, 11, t.statementDate); dat(ws, row, 12, t.dueDate); ws.set(row, 13, t.paymentStatus); ws.set(row, 14, t.notes); row++;
+    ws.set(row, 1, t.id); dat(ws, row, 2, t.date); ws.set(row, 3, t.type); ws.set(row, 4, t.category); ws.set(row, 5, t.subCategory); ws.set(row, 6, t.description); ws.set(row, 7, t.paymentChannel ?? t.paymentMethod); ws.set(row, 8, t.fundingSource ?? ''); ws.set(row, 9, t.creditCard);
+    cur(ws, row, 10, t.amountPaise); if (t.linkedTxnId != null) ws.set(row, 11, t.linkedTxnId); dat(ws, row, 12, t.statementDate); dat(ws, row, 13, t.dueDate); ws.set(row, 14, t.paymentStatus); ws.set(row, 15, t.notes); row++;
   }
   const last = row - 1; ws.row = row;
   if (last >= first) {
-    ws.cf.push({ sqref: `M${first}:M${last}`, type: 'containsText', operator: 'containsText', text: 'Overdue', formula: `NOT(ISERROR(SEARCH("Overdue",M${first})))`, dxf: cfRed(wb) });
+    ws.cf.push({ sqref: `N${first}:N${last}`, type: 'containsText', operator: 'containsText', text: 'Overdue', formula: `NOT(ISERROR(SEARCH("Overdue",N${first})))`, dxf: cfRed(wb) });
+    ws.cf.push({ sqref: `H${first}:H${last}`, type: 'containsText', operator: 'containsText', text: 'Unresolved', formula: `NOT(ISERROR(SEARCH("Unresolved",H${first})))`, dxf: cfAmber(wb) });
     row++; const by = (type) => sumBy(r.transactions.filter((t) => t.type === type), (t) => t.amountPaise);
     for (const [label, type] of [['Total expenses (gross)', 'expense'], ['Total refunds', 'refund'], ['Total income', 'income']]) {
-      ws.set(row, 8, label); money(ws, row, 9, `SUMIF(C${first}:C${last},"${type}",I${first}:I${last})`, R(by(type))); totalRow(ws, row, 14); row++;
+      ws.set(row, 9, label); money(ws, row, 10, `SUMIF(C${first}:C${last},"${type}",J${first}:J${last})`, R(by(type))); totalRow(ws, row, 15); row++;
     }
-    ws.set(row, 8, 'Net expenses'); money(ws, row, 9, `I${row - 3}-I${row - 2}`, R(by('expense') - by('refund'))); totalRow(ws, row, 14);
-    ws.filter = `A4:N${last}`;
+    ws.set(row, 9, 'Net expenses'); money(ws, row, 10, `J${row - 3}-J${row - 2}`, R(by('expense') - by('refund'))); totalRow(ws, row, 15);
+    ws.filter = `A4:O${last}`;
   }
 }
 
+function fundingSheet(wb, used, r) {
+  const ws = newSheet(wb, used, 'Funding Source Summary', 'Spending by actual funding source', r, [['Funding Source', 30], ['Type', 14], ['Transactions', 14], ['Gross Expense', 18], ['Refund Amount', 18], ['Net Expense', 18]]);
+  let row = ws.row; const first = row;
+  for (const m of r.fundingSources || []) { ws.set(row, 1, m.name); ws.set(row, 2, m.type); ws.set(row, 3, m.count); cur(ws, row, 4, m.gross); cur(ws, row, 5, m.refund); money(ws, row, 6, `D${row}-E${row}`, R(m.gross - m.refund)); row++; }
+  ws.set(row, 1, 'Total');
+  if (row > first) { ws.formula(row, 3, `SUM(C${first}:C${row - 1})`, sumBy(r.fundingSources, (m) => m.count)); [[4, 'gross'], [5, 'refund'], [6, 'net']].forEach(([c, k]) => { const l = colLetter(c); money(ws, row, c, `SUM(${l}${first}:${l}${row - 1})`, R(sumBy(r.fundingSources, (m) => m[k]))); }); }
+  totalRow(ws, row, 6); ws.row = row + 1; filter(ws, 6);
+}
+
+function accountSheet(wb, used, r) {
+  const ws = newSheet(wb, used, 'Account Balances', `Account balances as of ${D.fmt(r.accounts?.asOf ?? r.to, 'dd/MMM/yyyy')}`, r, [['Account', 28], ['Type', 12], ['Opening Balance', 18], ['Total Credits', 18], ['Total Debits', 18], ['Transfers Received', 18], ['Transfers Sent', 18], ['Current Balance', 18]]);
+  let row = ws.row; const first = row; const a = r.accounts; if (!a) return;
+  for (const x of [...a.rows, ...(a.hasUnassigned ? [a.unassigned] : [])]) {
+    ws.set(row, 1, x.name); ws.set(row, 2, x.type); cur(ws, row, 3, x.openingPaise); cur(ws, row, 4, x.creditsPaise); cur(ws, row, 5, x.debitsPaise); cur(ws, row, 6, x.transfersInPaise); cur(ws, row, 7, x.transfersOutPaise);
+    money(ws, row, 8, `C${row}+D${row}-E${row}+F${row}-G${row}`, R(x.balancePaise)); row++;
+  }
+  ws.set(row, 1, 'Total (equals Actual Cash Balance)');
+  if (row > first) [3, 4, 5, 6, 7, 8].forEach((c) => { const l = colLetter(c); const key = ['openingPaise', 'creditsPaise', 'debitsPaise', 'transfersInPaise', 'transfersOutPaise', 'balancePaise'][c - 3]; const all = [...a.rows, ...(a.hasUnassigned ? [a.unassigned] : [])]; money(ws, row, c, `SUM(${l}${first}:${l}${row - 1})`, R(sumBy(all, (x) => x[key]))); });
+  totalRow(ws, row, 8); ws.row = row + 1; filter(ws, 8);
+  ws.cf.push({ sqref: `H${first}:H${Math.max(first, row - 1)}`, type: 'cellIs', operator: 'lessThan', formula: '0', dxf: cfRed(wb) });
+}
 function refundSheet(wb, used, r) {
   const ws = newSheet(wb, used, 'Refund Details', 'Refund Details (not income)', r, [['Refund ID', 11], ['Refund Date', 14], ['Original Expense ID', 14], ['Original Date', 14], ['Original Description', 34], ['Category', 18], ['Sub-category', 18], ['Payment Method', 22], ['Credit Card', 20], ['Refund Amount', 16], ['Applied To', 40], ['Notes', 28]]);
   let row = ws.row; const first = row;

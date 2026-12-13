@@ -90,9 +90,8 @@ export class StatementView {
 export function buildStatements(s, today, horizon) {
   const all = [];
   for (const card of s.cards) {
-    const pmIds = new Set(s.paymentMethods.filter((p) => p.cardId === card.id && p.type === PM.credit).map((p) => p.id));
-    const purchases = s.txns.filter((t) => t.type === TX.expense && t.paymentMethodId != null && pmIds.has(t.paymentMethodId));
-    const refunds = s.txns.filter((t) => { if (t.type !== TX.refund || t.linkedTxnId == null) return false; const o = s.txById.get(t.linkedTxnId); return o && o.paymentMethodId != null && pmIds.has(o.paymentMethodId); });
+    const purchases = s.txns.filter((t) => t.type === TX.expense && s.cardIdOfTxn(t) === card.id);
+    const refunds = s.txns.filter((t) => { if (t.type !== TX.refund || t.linkedTxnId == null) return false; const o = s.txById.get(t.linkedTxnId); return !!o && s.cardIdOfTxn(o) === card.id; });
     const persisted = s.statementRows.filter((r) => r.cardId === card.id);
     if (!purchases.length && !refunds.length && !persisted.length) continue;
 
@@ -135,9 +134,8 @@ export function buildStatements(s, today, horizon) {
 export function materializableCycles(s, today) {
   const res = [];
   for (const card of s.cards) {
-    const pmIds = new Set(s.paymentMethods.filter((p) => p.cardId === card.id).map((p) => p.id));
-    const dates = s.txns.filter((t) => (t.type === TX.expense && t.paymentMethodId != null && pmIds.has(t.paymentMethodId))
-      || (t.type === TX.refund && t.linkedTxnId != null && (() => { const o = s.txById.get(t.linkedTxnId); return o && o.paymentMethodId != null && pmIds.has(o.paymentMethodId); })())).map((t) => t.date);
+    const dates = s.txns.filter((t) => (t.type === TX.expense && s.cardIdOfTxn(t) === card.id)
+      || (t.type === TX.refund && t.linkedTxnId != null && (() => { const o = s.txById.get(t.linkedTxnId); return !!o && s.cardIdOfTxn(o) === card.id; })())).map((t) => t.date);
     if (!dates.length) continue;
     const cycles = buildCycles(card, s.statementRows, dates.reduce((a, b) => (a < b ? a : b)), today);
     res.push(...cycles.filter((c) => c.rowId == null && c.end <= today));

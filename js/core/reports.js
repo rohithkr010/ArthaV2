@@ -2,6 +2,7 @@
 import * as D from './dates.js';
 import { TX } from './snapshot.js';
 import { spendEntries, cashEvents, openingCashAt, statements, balances, budgetLines, filterMatches, filterIsEmpty, NO_FILTER } from './ledger.js';
+import { accountBalances } from './accounts.js';
 import { sumBy, sortBy, groupBy, round1 } from './util.js';
 
 export function buckets(from, to, granularity) {
@@ -77,6 +78,10 @@ export function buildReport(s, from, to, filter = NO_FILTER, today, granularity 
     return { categoryId: cat, category: cat === 0 ? 'Uncategorised' : s.catName(cat), subCategoryId: sub, subCategory: sub === 0 ? '(No sub-category)' : s.subName(sub), count: g.length, gross: gr, refund: rf, net: gr - rf, pctOfCategory: pct(gr - rf, catNet.get(cat) ?? 0) };
   }), (r) => r.category, [(r) => r.net, 'desc'], (r) => r.subCategory);
 
+  const fundingSources = sortBy([...groupBy(spend, (e) => e.fundingId ?? 'none')].map(([key, g]) => {
+    const [gr, rf] = split(g); const pm = key !== 'none' ? s.pmById.get(key) : null;
+    return { fundingSourceId: key === 'none' ? null : key, name: pm?.name ?? 'Unresolved funding source', type: pm?.type ?? '', count: g.length, gross: gr, refund: rf, net: gr - rf };
+  }), [(m) => m.net, 'desc']);
   const methods = sortBy([...groupBy(spend, (e) => e.paymentMethodId ?? 'none')].map(([key, g]) => {
     const [gr, rf] = split(g); const pm = key !== 'none' ? s.pmById.get(key) : null;
     return { paymentMethodId: key === 'none' ? null : key, name: pm?.name ?? 'Unknown', type: pm?.type ?? '', count: g.length, gross: gr, refund: rf, net: gr - rf };
@@ -94,12 +99,14 @@ export function buildReport(s, from, to, filter = NO_FILTER, today, granularity 
     if ((t.type === TX.income || t.type === TX.transfer) && !filterIsEmpty(filter)) continue;
     const origin = t.type === TX.refund && t.linkedTxnId != null && s.txById.has(t.linkedTxnId) ? s.txById.get(t.linkedTxnId) : t;
     const pmId = t.type === TX.refund ? origin.paymentMethodId : t.paymentMethodId;
-    const cid = s.cardIdOfMethod(pmId); const card = cid != null && s.cardById.has(cid) ? s.cardById.get(cid).name : '';
+    const cid = s.cardIdOfTxn(origin); const card = cid != null && s.cardById.has(cid) ? s.cardById.get(cid).name : '';
+    const fid = t.type === TX.income || t.type === TX.transfer ? t.paymentMethodId : s.fundingOf(origin);
+    const fundingSource = t.type === TX.income || t.type === TX.transfer ? s.pmName(fid) : fid != null ? s.pmName(fid) : s.isUnresolvedChannel(origin) ? 'Unresolved' : '';
     const sv = stmtOfTxn.get(t.id);
     const status = t.type === TX.income ? 'Received' : t.type === TX.transfer ? 'Transferred' : (t.type === TX.expense && !sv) ? 'Paid' : (t.type === TX.refund && !sv) ? 'Refunded'
       : sv.status[0].toUpperCase() + sv.status.slice(1) + (sv.basis === 'estimated' ? ' (estimated)' : '');
     txRows.push({ id: t.id, date: t.date, type: t.type, category: s.catName(origin.categoryId), subCategory: s.subName(origin.subCategoryId), description: t.description,
-      paymentMethod: t.type === TX.income ? s.pmName(t.paymentMethodId) : s.pmName(pmId), creditCard: card, amountPaise: t.amountPaise, linkedTxnId: t.linkedTxnId ?? null,
+      paymentMethod: t.type === TX.income ? s.pmName(t.paymentMethodId) : s.pmName(pmId), paymentChannel: t.type === TX.income ? s.pmName(t.paymentMethodId) : s.pmName(pmId), fundingSource, creditCard: card, amountPaise: t.amountPaise, linkedTxnId: t.linkedTxnId ?? null,
       statementDate: sv?.statementDate ?? null, dueDate: sv?.dueDate ?? null, paymentStatus: status, notes: t.notes ?? '' });
   }
 
@@ -108,7 +115,7 @@ export function buildReport(s, from, to, filter = NO_FILTER, today, granularity 
   const refundRows = [];
   for (const t of sortBy(s.txns.filter((t) => t.type === TX.refund && spendIds.has(t.id)), (t) => t.date)) {
     const o = s.txById.get(t.linkedTxnId);
-    const cid = s.cardIdOfMethod(o.paymentMethodId); const cardName = cid != null && s.cardById.has(cid) ? s.cardById.get(cid).name : '';
+    const cid = s.cardIdOfTxn(o); const cardName = cid != null && s.cardById.has(cid) ? s.cardById.get(cid).name : '';
     const sv = stmtOfTxn.get(t.id);
     refundRows.push({ id: t.id, date: t.date, originalId: o.id, originalDate: o.date, originalDescription: o.description, category: s.catName(o.categoryId), subCategory: s.subName(o.subCategoryId),
       paymentMethod: s.pmName(o.paymentMethodId), creditCard: cardName, amountPaise: t.amountPaise,
@@ -143,8 +150,10 @@ export function buildReport(s, from, to, filter = NO_FILTER, today, granularity 
   if (filter.categoryId != null) ft.push('Category: ' + s.catName(filter.categoryId));
   if (filter.subCategoryId != null) ft.push('Sub-category: ' + s.subName(filter.subCategoryId));
   if (filter.paymentMethodId != null) ft.push('Payment method: ' + s.pmName(filter.paymentMethodId));
+  if (filter.fundingSourceId != null) ft.push('Funding source: ' + s.pmName(filter.fundingSourceId));
+  if (filter.paymentType) ft.push('Payment type: ' + filter.paymentType);
   if (filter.cardId != null) ft.push('Credit card: ' + (s.cardById.get(filter.cardId)?.name ?? '?'));
 
-  return { from, to, generatedOn: today, filter, filterText: ft.length ? ft.join('; ') : 'None', granularity, summary, balance: bal, categories: cats, subCategories: subs, methods,
+  return { from, to, generatedOn: today, filter, filterText: ft.length ? ft.join('; ') : 'None', granularity, summary, balance: bal, categories: cats, subCategories: subs, methods, fundingSources, accounts: accountBalances(s, to > today ? today : to),
     transactions: txRows, incomes, refunds: refundRows, cardPayments: payRows, statements: relevant, budgets: budgetLines(s, month), cashFlow: cash, trend };
 }

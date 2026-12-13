@@ -2,7 +2,6 @@ import { h, fmt, fmt0, fdate, fdateShort, cap, toPaise, rupeesStr, monthName, da
 import { get, put, del } from '../api.js';
 import { state } from '../state.js';
 import { sheet, field, chip, empty, skeletons, confirmDialog, toast, fail, segmented } from '../ui.js';
-import { progress } from '../charts.js';
 import { openPaymentForm, openTxnDetail } from '../forms.js';
 import { txnRow } from './dashboard.js';
 
@@ -18,11 +17,10 @@ export async function render(root) {
   function draw(r) {
     const view = (list) => cardFilter ? list.filter((v) => String(v.cardId) === cardFilter) : list;
     const sec = r.sections;
-    const cardTiles = r.cards.filter((c) => c.card.active || c.usedPaise > 0).map((c) => h('div', { class: 'card stack sm', style: { opacity: c.card.active ? 1 : .6 } },
+    const cardTiles = r.cards.filter((c) => c.card.active || c.billedOutstandingPaise > 0 || c.unbilledPaise > 0).map((c) => h('div', { class: 'card stack sm', style: { opacity: c.card.active ? 1 : .6 } },
       h('div', { class: 'row between' }, h('b', null, c.card.name), c.card.active ? null : chip('Inactive')),
       h('div', { class: 'small muted' }, `${c.card.bank}${c.card.last4 ? ' ••' + c.card.last4 : ''} · statement day ${c.card.statementDay}, due day ${c.card.dueDay} ${c.card.dueMonthOffset ? 'next month' : 'same month'}`),
-      h('div', { class: 'grid', style: { gridTemplateColumns: '1fr 1fr' } }, mini('Billed outstanding', c.billedOutstandingPaise), mini('Unbilled (estimated)', c.unbilledPaise)),
-      c.card.limitPaise ? h('div', { class: 'stack sm' }, progress(c.usedPaise, c.card.limitPaise, 80), h('div', { class: 'small muted' }, `${fmt0(c.availableCreditPaise)} of ${fmt0(c.card.limitPaise)} limit available`)) : null));
+      h('div', { class: 'grid', style: { gridTemplateColumns: '1fr 1fr' } }, mini('Billed amount (unpaid, confirmed)', c.billedOutstandingPaise), mini('Unbilled amount (estimated)', c.unbilledPaise))));
     const sections = [
       ['Overdue payments', 'overdue', view(sec.overdue), 'Unpaid statements past their due date. They stay here until you record the payment.'],
       [`Current month payments (${monthName(r.month)})`, 'due', view(sec.currentMonth), null],

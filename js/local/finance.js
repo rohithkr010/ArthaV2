@@ -2,7 +2,7 @@
 // data object and throws ApiException on invalid input; Store.mutate() makes the whole call atomic.
 import * as D from '../core/dates.js';
 import * as Money from '../core/money.js';
-import { Snapshot, PM, PM_ALL, TX, NO_OPENING } from '../core/snapshot.js';
+import { Snapshot, PM, PM_ALL, TX, NO_OPENING, FUNDING_TYPES, CHANNEL_TYPES } from '../core/snapshot.js';
 import { buildStatements, materializableCycles, validateConfig } from '../core/billing.js';
 import { fail, bad } from '../core/errors.js';
 import { sumBy, sortBy } from '../core/util.js';
@@ -40,6 +40,14 @@ const color = (c) => (!c || !String(c).trim() ? null : COLOR.test(String(c).trim
 const icon = (i) => (!i || !String(i).trim() ? null : String(i).trim().length <= 16 ? String(i).trim() : (() => { throw bad('Icon is too long.'); })());
 const idOrNull = (v) => (v === undefined || v === null || v === '' ? null : Number(v));
 
+// ---------- audit trail ----------
+const plain = (o) => (o ? JSON.parse(JSON.stringify(o)) : null);
+/** Every create / change / delete of a transaction is recorded with the original and updated values. History never feeds a calculation. */
+export function audit(store, d, action, txnId, before, after, note) {
+  d.audit.push({ id: store.nextId('audit'), txnId, action, at: now(), before: plain(before), after: plain(after), ...(note ? { note } : {}) });
+}
+const isAcct = (m) => m.type === PM.bank || m.type === PM.cash;
+
 // ---------- transactions ----------
 export function saveTxn(store, d, id, i) {
   const s = snap(d);
@@ -55,13 +63,14 @@ export function saveTxn(store, d, id, i) {
 
   const date = parseDate(i.date, 'Date'), amount = amountOf(i.amountPaise);
   const desc = text(i.description, 'Description', 200), notes = text(i.notes, 'Notes', 1000);
-  let cat = null, sub = null, pm = idOrNull(i.paymentMethodId), toPm = null, link = null, source = null, billDue = null;
+  let cat = null, sub = null, pm = idOrNull(i.paymentMethodId), toPm = null, link = null, source = null, billDue = null, funding = null;
 
+  /** A payment method used by a NEW or CHANGED entry must exist and be active. An unchanged historical method may stay even if it was deactivated since. */
   const method = (pid, allowCard, changed, label) => {
     const m = pid != null ? s.pmById.get(pid) : null;
     if (!m) throw bad(`${label} is required.`);
     if (!allowCard && m.type === PM.credit) throw bad(`${label} cannot be a credit card.`);
-    if (!m.active && changed) throw bad(`${label} "${m.name}" is inactive.`);
+    if (!m.active && changed) throw bad(`${label} "${m.name}" is inactive. Reactivate it in Master Settings or choose another.`, 'inactive_method');
     return m;
   };
 
@@ -77,7 +86,21 @@ export function saveTxn(store, d, id, i) {
       if (!subcat.active && existing?.subCategoryId !== sc) throw bad(`Sub-category "${subcat.name}" is inactive.`);
       sub = sc;
     }
-    method(pm, true, existing?.paymentMethodId !== pm, 'Payment method');
+    const methodUnchanged = existing?.paymentMethodId === pm;
+    const m = method(pm, true, !methodUnchanged, 'Payment method');
+    if (s.isChannelType(m.type)) {
+      // UPI / Tap & Pay only initiate the payment; the money comes from a funding source (bank account, debit card or credit card)
+      const fid = idOrNull(i.fundingSourceId);
+      if (fid == null) {
+        if (!(existing && methodUnchanged && existing.fundingSourceId == null)) throw bad(`Choose the funding source for this ${m.type === PM.upi ? 'UPI' : 'Tap & Pay'} payment (the bank account or card that pays for it).`, 'funding_required');
+      } else {
+        const fm = s.pmById.get(fid);
+        if (!fm) throw bad('The funding source does not exist.', 'invalid_funding');
+        if (!FUNDING_TYPES.includes(fm.type)) throw bad(`"${fm.name}" cannot be a funding source. Use an active bank account, debit card or credit card.`, 'invalid_funding');
+        if (!fm.active && !(existing && methodUnchanged && existing.fundingSourceId === fid)) throw bad(`Funding source "${fm.name}" is inactive. Reactivate it or choose another.`, 'inactive_method');
+        funding = fid;
+      }
+    }
     if (i.billDueDate) billDue = parseDate(i.billDueDate, 'Next due date');
     if (existing) {
       const refs = s.txns.filter((t) => t.type === TX.refund && t.linkedTxnId === existing.id);
@@ -86,12 +109,16 @@ export function saveTxn(store, d, id, i) {
     }
   } else if (type === TX.income) {
     source = text(i.source, 'Income source', 100, true);
-    method(pm, false, existing?.paymentMethodId !== pm, 'Receiving account');
+    const unchanged = existing?.paymentMethodId === pm;
+    const m = method(pm, false, !unchanged, 'Receiving account');
+    if (!isAcct(m) && !unchanged) throw bad('Income must be received into a bank account or cash.', 'not_account');
   } else if (type === TX.transfer) {
     const to = idOrNull(i.toPaymentMethodId);
-    method(pm, false, existing?.paymentMethodId !== pm, 'From account');
-    method(to, false, existing?.toPaymentMethodId !== to, 'To account');
-    if (pm === to) throw bad('Transfer accounts must be different.');
+    // transfers move money between BANK ACCOUNTS only (cash, UPI, cards, debit cards, Tap & Pay and "other" are not accounts); enforced here, not just in the UI
+    const fromM = method(pm, false, existing?.paymentMethodId !== pm, 'From account'), toM = method(to, false, existing?.toPaymentMethodId !== to, 'To account');
+    if (fromM.type !== PM.bank && (!existing || existing.paymentMethodId !== pm)) throw bad('Transfers can only be made from a bank account.', 'not_bank_account');
+    if (toM.type !== PM.bank && (!existing || existing.toPaymentMethodId !== to)) throw bad('Transfers can only be made to a bank account.', 'not_bank_account');
+    if (pm === to) throw bad('Transfer source and destination accounts must be different.');
     toPm = to;
   } else { // refund
     const lid = existing?.linkedTxnId ?? idOrNull(i.linkedTxnId);
@@ -101,29 +128,53 @@ export function saveTxn(store, d, id, i) {
     const already = sumBy(s.txns.filter((t) => t.type === TX.refund && t.linkedTxnId === lid && t.id !== existing?.id), (t) => t.amountPaise);
     if (amount + already > orig.amountPaise) throw bad(`Total refunds (${Money.format(amount + already)}) cannot exceed the original expense (${Money.format(orig.amountPaise)}).`, 'refund_exceeds');
     if (date < orig.date) throw bad('A refund cannot be dated before the original expense.');
-    if (s.isCardMethod(orig.paymentMethodId)) pm = null;
-    else { pm ??= orig.paymentMethodId; method(pm, false, existing?.paymentMethodId !== pm, 'Refund received in'); }
+    if (s.isCardTxn(orig)) pm = null;                       // a card refund is a credit on the card statement, not cash
+    else {
+      pm ??= s.accountOfTxn(orig) ?? orig.paymentMethodId;  // default: the account that paid for the expense
+      const unchanged = existing?.paymentMethodId === pm, m = method(pm, false, !unchanged, 'Refund received in');
+      if (!isAcct(m) && !unchanged) throw bad('A refund must be received into a bank account or cash.', 'not_account');
+    }
   }
 
   const cr = i.clientRequestId && String(i.clientRequestId).trim() ? String(i.clientRequestId).trim() : null;
   if (!existing) {
     const nid = store.nextId('txns');
-    d.txns.push({ id: nid, type, date, amountPaise: amount, categoryId: cat, subCategoryId: sub, paymentMethodId: pm, toPaymentMethodId: toPm, source, description: desc, notes: notes || null, linkedTxnId: link, billDueDate: billDue, clientRequestId: cr, createdAt: now(), updatedAt: now() });
+    const row = { id: nid, type, date, amountPaise: amount, categoryId: cat, subCategoryId: sub, paymentMethodId: pm, fundingSourceId: funding, toPaymentMethodId: toPm, source, description: desc, notes: notes || null,
+      linkedTxnId: link, billDueDate: billDue, clientRequestId: cr, recurringKey: i.recurringKey || null, createdAt: now(), updatedAt: now() };
+    d.txns.push(row); audit(store, d, 'create', nid, null, row);
     return { id: nid, duplicate: false };
   }
-  const t = d.txns.find((x) => x.id === existing.id);
-  Object.assign(t, { date, amountPaise: amount, categoryId: cat, subCategoryId: sub, paymentMethodId: pm, toPaymentMethodId: toPm, source, description: desc, notes: notes || null, billDueDate: billDue, updatedAt: now() });
-  if (type === TX.expense && !s.isCardMethod(pm)) {
-    for (const r of d.txns) if (r.linkedTxnId === t.id && (r.paymentMethodId == null || s.isCardMethod(r.paymentMethodId))) r.paymentMethodId = pm;
+  const t = d.txns.find((x) => x.id === existing.id), before = plain(t);
+  Object.assign(t, { date, amountPaise: amount, categoryId: cat, subCategoryId: sub, paymentMethodId: pm, fundingSourceId: funding, toPaymentMethodId: toPm, source, description: desc, notes: notes || null, billDueDate: billDue, updatedAt: now() });
+  if (type === TX.expense) {
+    const nowCard = s.cardIdOfMethod(funding ?? pm) != null;
+    if (!nowCard) for (const r of d.txns) if (r.linkedTxnId === t.id && (r.paymentMethodId == null || s.isCardMethod(r.paymentMethodId))) r.paymentMethodId = s.accountOfPm(funding ?? pm) ?? pm;
   }
+  audit(store, d, 'update', t.id, before, t);
   return { id: t.id, duplicate: false };
 }
 
-export function deleteTxn(d, id) {
+export function deleteTxn(store, d, id) {
   const t = d.txns.find((x) => x.id === id);
   if (!t) throw fail(404, 'not_found', 'Transaction not found.');
   if (t.type === TX.expense && d.txns.some((x) => x.linkedTxnId === id)) throw fail(409, 'has_refunds', 'This expense has refunds. Delete the refunds first.');
+  audit(store, d, 'delete', id, t, null);     // the audit trail keeps the deleted values; the transaction itself leaves every calculation
   d.txns = d.txns.filter((x) => x.id !== id);
+}
+
+/** Historical UPI / Tap & Pay payments have no funding source. This lets the user resolve one manually; nothing is ever assigned automatically. */
+export function setFundingSource(store, d, id, fundingId) {
+  const s = snap(d), t = s.txById.get(id);
+  if (!t) throw fail(404, 'not_found', 'Transaction not found.');
+  if (t.type !== TX.expense || !s.isUnresolvedChannel(t)) throw bad('This transaction does not need a funding source.');
+  const fm = fundingId != null ? s.pmById.get(Number(fundingId)) : null;
+  if (!fm || !FUNDING_TYPES.includes(fm.type)) throw bad('Choose an active bank account, debit card or credit card.', 'invalid_funding');
+  if (!fm.active) throw bad(`Funding source "${fm.name}" is inactive.`, 'inactive_method');
+  const row = d.txns.find((x) => x.id === id), before = plain(row);
+  row.fundingSourceId = fm.id; row.updatedAt = now();
+  if (fm.type !== PM.credit) for (const r of d.txns) if (r.linkedTxnId === id && r.paymentMethodId == null) r.paymentMethodId = s.accountOfPm(fm.id);
+  audit(store, d, 'reconcile', id, before, row, 'Funding source assigned');
+  return id;
 }
 
 // ---------- master data ----------
@@ -162,24 +213,59 @@ export function saveSubCategory(store, d, id, i) {
   return id;
 }
 
+/** How many records reference a payment method (as method, destination, funding source, payer, debit-card link or recurring template). */
+export function methodUsage(d, id) {
+  return d.txns.filter((t) => t.paymentMethodId === id || t.toPaymentMethodId === id || t.fundingSourceId === id).length
+    + d.payments.filter((p) => p.fromPaymentMethodId === id).length + d.paymentMethods.filter((p) => p.linkedAccountId === id).length
+    + (d.recurring || []).filter((r) => r.paymentMethodId === id || r.fundingSourceId === id || r.toPaymentMethodId === id).length;
+}
+const money0 = (v, label) => { if (v == null || v === '') return 0; if (!Number.isInteger(v) || Math.abs(v) > MAX_PAISE) throw bad(`${label} is not a valid amount.`); return v; };
+
 export function savePaymentMethod(store, d, id, i) {
   const name = text(i.name, 'Payment method name', 60, id == null);
+  const checkLink = (type, link) => {
+    if (link == null) return null;
+    const a = d.paymentMethods.find((p) => p.id === Number(link));
+    if (type !== PM.debit) throw bad('Only a debit card can be linked to a bank account.');
+    if (!a || a.type !== PM.bank) throw bad('A debit card can only be linked to a bank account.', 'invalid_link');
+    return a.id;
+  };
   if (id == null) {
     if (!i.type || !PM_ALL.includes(i.type)) throw bad('Choose a payment method type.');
     if (i.type === PM.credit) throw bad('Add credit cards under Master Settings > Credit Cards; they create their payment method automatically.');
     if (dupName(d.paymentMethods, name, null)) throw fail(409, 'duplicate', 'A payment method with this name already exists.');
     const nid = store.nextId('paymentMethods');
-    d.paymentMethods.push({ id: nid, name, type: i.type, active: true, cardId: null });
+    d.paymentMethods.push({ id: nid, name, type: i.type, active: true, cardId: null, bank: text(i.bank, 'Bank name', 60), description: text(i.description, 'Description', 200),
+      linkedAccountId: checkLink(i.type, idOrNull(i.linkedAccountId)), openingPaise: (i.type === PM.bank || i.type === PM.cash) ? money0(i.openingPaise, 'Opening balance') : 0 });
     return nid;
   }
   const cur = d.paymentMethods.find((p) => p.id === id); if (!cur) throw fail(404, 'not_found', 'Payment method not found.');
   const nn = name || cur.name;
   if (dupName(d.paymentMethods, nn, id)) throw fail(409, 'duplicate', 'A payment method with this name already exists.');
-  cur.name = nn; cur.active = i.active ?? cur.active;
-  if (cur.cardId != null) { const card = d.cards.find((c) => c.id === cur.cardId); if (card) { card.name = nn; card.active = cur.active; } }
+  // changing the TYPE would silently change how existing transactions are calculated, so it is only allowed while nothing uses the method
+  let type = cur.type;
+  if (i.type != null && i.type !== cur.type) {
+    if (!PM_ALL.includes(i.type)) throw bad('Choose a payment method type.');
+    if (cur.cardId != null || i.type === PM.credit) throw bad('Credit cards are managed under Credit cards; their type cannot be changed here.', 'unsafe_type_change');
+    const n = methodUsage(d, id);
+    if (n > 0) throw bad(`The type cannot be changed because "${cur.name}" is already used by ${n} record${n === 1 ? '' : 's'}. Create a new payment method instead (or edit its name and details).`, 'unsafe_type_change');
+    type = i.type;
+  }
+  // deactivation never removes history or liabilities; a deactivated method simply stops being offered for NEW entries
+  const link = type === PM.debit ? (i.linkedAccountId !== undefined ? checkLink(type, idOrNull(i.linkedAccountId)) : cur.linkedAccountId) : null;
+  const opening = (type === PM.bank || type === PM.cash) ? (i.openingPaise !== undefined ? money0(i.openingPaise, 'Opening balance') : cur.openingPaise || 0) : 0;
+  Object.assign(cur, { name: nn, type, active: i.active ?? cur.active, bank: i.bank !== undefined ? text(i.bank, 'Bank name', 60) : cur.bank || '',
+    description: i.description !== undefined ? text(i.description, 'Description', 200) : cur.description || '', linkedAccountId: link, openingPaise: opening });
+  if (cur.cardId != null) { const card = d.cards.find((c) => c.id === cur.cardId); if (card) { card.name = nn; card.active = cur.active; if (i.bank !== undefined && i.bank.trim()) card.bank = i.bank.trim(); } }
   return id;
 }
 
+/** Sets the part of the overall opening balance that belongs to one bank / cash account (an allocation: the overall opening balance is unchanged). */
+export function setAccountOpening(d, id, paise) {
+  const m = d.paymentMethods.find((p) => p.id === id);
+  if (!m || (m.type !== PM.bank && m.type !== PM.cash)) throw bad('Opening balances can be set for bank accounts and cash only.');
+  m.openingPaise = money0(paise, 'Opening balance');
+}
 export function saveCard(store, d, id, i, today) {
   if (id == null) {
     const name = text(i.name, 'Card name', 60, true), bank = text(i.bank, 'Bank name', 60, true), last4 = text(i.last4, 'Last four digits', 4);
@@ -250,7 +336,7 @@ export function payStatement(store, d, key, i, today) {
   if (date > today) throw bad('Payment date cannot be in the future; record the actual payment date.');
   if (date < v.statementDate) throw bad('Payment date cannot be before the statement date.');
   const pid = idOrNull(i.fromPaymentMethodId), pm = pid != null ? s.pmById.get(pid) : null;
-  if (!pm || !pm.active || pm.type === PM.credit) throw bad('Choose the active account used for payment.');
+  if (!pm || !pm.active || (pm.type !== PM.bank && pm.type !== PM.cash)) throw bad('Choose the active bank account (or cash) the bill is paid from.');
   const sid = persistView(store, d, v);
   const nid = store.nextId('payments');
   d.payments.push({ id: nid, cardId: v.cardId, statementId: sid, amountPaise: amount, paymentDate: date, fromPaymentMethodId: pid, notes: text(i.notes, 'Notes', 500) || null,
@@ -269,7 +355,7 @@ export function editPayment(d, id, i, today) {
   if (date > today) throw bad('Payment date cannot be in the future.');
   if (date < v.statementDate) throw bad('Payment date cannot be before the statement date.');
   const from = idOrNull(i.fromPaymentMethodId) ?? p.fromPaymentMethodId, pm = from != null ? s.pmById.get(from) : null;
-  if (!pm || pm.type === PM.credit || (!pm.active && from !== p.fromPaymentMethodId)) throw bad('Choose a valid account used for payment.');
+  if (!pm || pm.type === PM.credit || (from !== p.fromPaymentMethodId && (!pm.active || (pm.type !== PM.bank && pm.type !== PM.cash)))) throw bad('Choose an active bank account (or cash) for the payment.');
   const row = d.payments.find((x) => x.id === id);
   Object.assign(row, { amountPaise: amount, paymentDate: date, fromPaymentMethodId: from, notes: i.notes ?? p.notes });
 }
@@ -375,4 +461,84 @@ export function seedDefaults(store, d) {
   savePaymentMethod(store, d, null, { name: 'Cash', type: PM.cash });
   savePaymentMethod(store, d, null, { name: 'Google Pay', type: PM.upi });
   savePaymentMethod(store, d, null, { name: 'Personal Bank Account', type: PM.bank });
+}
+
+// ---------- notes (independent of every financial calculation) ----------
+export function saveNote(store, d, id, i) {
+  const title = text(i.title, 'Title', 120, true), content = text(i.content, 'Note', 20000);
+  if (id == null) {
+    const nid = store.nextId('notes');
+    d.notes.push({ id: nid, title, content, pinned: !!i.pinned, createdAt: now(), updatedAt: now() });
+    return nid;
+  }
+  const n = d.notes.find((x) => x.id === id); if (!n) throw fail(404, 'not_found', 'Note not found.');
+  Object.assign(n, { title, content, pinned: i.pinned ?? n.pinned, updatedAt: now() });
+  return id;
+}
+export function setNotePinned(d, id, pinned) {
+  const n = d.notes.find((x) => x.id === id); if (!n) throw fail(404, 'not_found', 'Note not found.');
+  n.pinned = !!pinned;     // pinning is a display choice: the modified time is not touched
+}
+export function deleteNote(d, id) { const k = d.notes.length; d.notes = d.notes.filter((n) => n.id !== id); if (d.notes.length === k) throw fail(404, 'not_found', 'Note not found.'); }
+
+// ---------- recurring transaction templates ----------
+import { FREQUENCIES, occurrenceDate, nextDateOf, occurrenceKey } from '../core/recurring.js';
+
+const templateTxn = (t, date, over = {}) => ({
+  type: t.type, date, amountPaise: t.amountPaise, categoryId: t.categoryId, subCategoryId: t.subCategoryId, paymentMethodId: t.paymentMethodId, fundingSourceId: t.fundingSourceId,
+  toPaymentMethodId: t.toPaymentMethodId, source: t.source, description: t.description || t.name, notes: t.notes, ...over,
+});
+/** Runs every real transaction rule against a throw-away copy of the data, so a template can never describe an entry that could not be recorded. */
+function dryRun(d, input) {
+  const copy = JSON.parse(JSON.stringify(d)); let n = 1_000_000_000;
+  saveTxn({ nextId: () => ++n }, copy, null, { ...input, clientRequestId: undefined, recurringKey: undefined });
+}
+export function saveRecurring(store, d, id, i) {
+  const name = text(i.name, 'Name', 80, true);
+  if (!['income', 'expense', 'transfer'].includes(i.type)) throw bad('Choose income, expense or transfer.');
+  if (!FREQUENCIES.includes(i.frequency)) throw bad('Choose daily, weekly, monthly or yearly.');
+  const start = parseDate(i.startDate, 'Start date'), end = i.endDate ? parseDate(i.endDate, 'End date') : null;
+  if (end && end < start) throw bad('The end date cannot be before the start date.');
+  const t = { name, type: i.type, amountPaise: amountOf(i.amountPaise), categoryId: idOrNull(i.categoryId), subCategoryId: idOrNull(i.subCategoryId), paymentMethodId: idOrNull(i.paymentMethodId),
+    fundingSourceId: idOrNull(i.fundingSourceId), toPaymentMethodId: idOrNull(i.toPaymentMethodId), source: i.type === 'income' ? text(i.source || name, 'Income source', 100, true) : null,
+    description: text(i.description, 'Description', 200), notes: text(i.notes, 'Notes', 1000), frequency: i.frequency, startDate: start, endDate: end, reminder: i.reminder !== false, active: i.active !== false };
+  dryRun(d, templateTxn(t, start));
+  if (id == null) {
+    const nid = store.nextId('recurring');
+    d.recurring.push({ id: nid, ...t, nextIndex: 0, lastRecordedDate: null, skipped: [], createdAt: now(), updatedAt: now() });
+    return nid;
+  }
+  const cur = d.recurring.find((x) => x.id === id); if (!cur) throw fail(404, 'not_found', 'Recurring transaction not found.');
+  const reschedule = cur.startDate !== start || cur.frequency !== t.frequency;
+  Object.assign(cur, t, { updatedAt: now() });
+  if (reschedule) { let n = 0; while (cur.lastRecordedDate && occurrenceDate(start, t.frequency, n) <= cur.lastRecordedDate && n < 100000) n++; cur.nextIndex = n; }
+  return id;
+}
+export function deleteRecurring(d, id) { const k = d.recurring.length; d.recurring = d.recurring.filter((r) => r.id !== id); if (d.recurring.length === k) throw fail(404, 'not_found', 'Recurring transaction not found.'); }
+
+/** Records the next scheduled occurrence as a real transaction (explicitly requested by the user), optionally with changes, and moves the schedule on. */
+export function recordRecurring(store, d, id, over = {}) {
+  const t = d.recurring.find((x) => x.id === id); if (!t) throw fail(404, 'not_found', 'Recurring transaction not found.');
+  const scheduled = nextDateOf(t); if (!scheduled) throw bad('This recurring transaction has ended.');
+  const key = occurrenceKey(t, scheduled);
+  if (d.txns.some((x) => x.recurringKey === key)) throw fail(409, 'duplicate', `The occurrence on ${D.fmt(scheduled)} has already been recorded.`);   // duplicate protection
+  const input = templateTxn(t, over.date || scheduled, Object.fromEntries(Object.entries(over).filter(([k]) => k !== 'date' && over[k] !== undefined)));
+  const res = saveTxn(store, d, null, { ...input, recurringKey: key });
+  t.nextIndex = (t.nextIndex ?? 0) + 1; t.lastRecordedDate = scheduled; t.updatedAt = now();
+  if (!nextDateOf(t)) t.active = false;
+  return res;
+}
+export function skipRecurring(d, id) {
+  const t = d.recurring.find((x) => x.id === id); if (!t) throw fail(404, 'not_found', 'Recurring transaction not found.');
+  const scheduled = nextDateOf(t); if (!scheduled) throw bad('This recurring transaction has ended.');
+  t.skipped = [...(t.skipped || []), { date: scheduled, at: now() }]; t.nextIndex = (t.nextIndex ?? 0) + 1; t.updatedAt = now();
+  if (!nextDateOf(t)) t.active = false;
+}
+
+// ---------- dashboard layout ----------
+export const DASH_SECTIONS = ['quick', 'reminders', 'todoReminders', 'recurring', 'backup', 'summary', 'accounts', 'breakdown', 'spend', 'daily', 'budget', 'cards', 'todos', 'notes', 'recent'];
+export function saveDashboardPrefs(d, prefs) {
+  const known = new Set(DASH_SECTIONS), clean = (a) => [...new Set((Array.isArray(a) ? a : []).filter((x) => known.has(x)))];
+  if (prefs == null) { delete d.settings.dashboard; return; }                         // restore defaults
+  d.settings.dashboard = { order: clean(prefs.order), hidden: clean(prefs.hidden) };
 }

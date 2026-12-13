@@ -2,6 +2,17 @@ import { h } from '../util.js';
 import { get, post } from '../api.js';
 import { field, toast } from '../ui.js';
 import { biometricSupported, unlockWithBiometric } from '../webauthn.js';
+
+/** Fingerprint / face button. Shown on EVERY screen that asks for the PIN (sign-in after a restart AND the lock screen) once a credential is registered. */
+function biometricRow(status, onUnlocked) {
+  const row = h('div', { class: 'stack sm' });
+  const btn = h('button', { class: 'btn block', onclick: async (e) => {
+    e.currentTarget.disabled = true;
+    try { await unlockWithBiometric(); onUnlocked(); } catch (er) { toast(er.message || 'Biometric unlock failed. Use your PIN.', er.code === 'cancelled' ? '' : 'err'); } finally { btn.disabled = false; }
+  } }, '\uD83D\uDD10 Unlock with fingerprint / face');
+  (async () => { if (status.biometricAvailable && await biometricSupported()) row.append(btn); })();
+  return row;
+}
 import { validatePin } from '../local/auth.js';
 import { ctx } from '../local/app.js';
 import { restoreBackup, saveRecoveryFile } from '../backup.js';
@@ -74,7 +85,8 @@ export function renderSetup(root, done) {
   step1(); root.replaceChildren(h('div', { class: 'auth' }, box));
 }
 
-export function renderLogin(root, { demo, localUser, user, pinLength }, done) {
+export function renderLogin(root, status, done) {
+  const { demo, localUser, user, pinLength } = status;
   if (localUser && user) localStorage.setItem('artha.user', user.username);
   const username = h('input', { type: 'text', autocomplete: 'username', value: localStorage.getItem('artha.user') || (demo ? 'demo' : ''), placeholder: 'Username', maxlength: 32, 'aria-label': 'Username' });
   const box = h('div', { class: 'box' });
@@ -84,8 +96,9 @@ export function renderLogin(root, { demo, localUser, user, pinLength }, done) {
       await post('/auth/login', { username: username.value.trim(), pin });
       localStorage.setItem('artha.user', username.value.trim()); done();
     }, autoLength: pinLength });
+    if (!pinLength) p.el.append(h('div', { class: 'small muted' }, 'Tip: sign in once with the \u2713 button. After that Artha signs you in automatically as soon as the last digit is entered.'));
     box.replaceChildren(logo(), h('h1', null, 'Sign in'), demo && h('div', { class: 'alert warn' }, 'Demo mode · username "demo", PIN 246810. This is sample data in a separate database.'),
-      h('div', { style: { textAlign: 'left' } }, localUser ? null : field('Username', username)), p.el,
+      h('div', { style: { textAlign: 'left' } }, localUser ? null : field('Username', username)), p.el, biometricRow(status, done),
       h('button', { class: 'btn ghost', onclick: recover }, 'Forgot PIN? Use recovery code'), restoreBtn());
   };
   const recover = () => {
@@ -109,8 +122,7 @@ export function renderLogin(root, { demo, localUser, user, pinLength }, done) {
 export async function renderLock(root, status, { onUnlocked, onLogout }) {
   const box = h('div', { class: 'box' });
   const p = pinPad({ label: 'Enter your PIN to unlock', autoLength: status.pinLength, onSubmit: async (pin) => { await post('/auth/unlock', { pin }); onUnlocked(); } });
-  const bio = h('button', { class: 'btn block hidden', onclick: async () => { try { await unlockWithBiometric(); onUnlocked(); } catch (e) { toast(e.message || 'Biometric unlock was cancelled', 'err'); } } }, '🔐 Unlock with fingerprint / face');
-  box.append(logo(), h('h1', null, 'Artha is locked'), h('div', { class: 'muted' }, status.user?.displayName || ''), p.el, bio, h('button', { class: 'btn ghost', onclick: onLogout }, 'Sign out'));
+  if (!status.pinLength) p.el.append(h('div', { class: 'small muted' }, 'Tip: unlock once with the \u2713 button. After that Artha unlocks automatically as soon as the last digit is entered.'));
+  box.append(logo(), h('h1', null, 'Artha is locked'), h('div', { class: 'muted' }, status.user?.displayName || ''), p.el, biometricRow(status, onUnlocked), h('button', { class: 'btn ghost', onclick: onLogout }, 'Sign out'));
   root.replaceChildren(h('div', { class: 'auth' }, box));
-  if (status.biometricAvailable && await biometricSupported()) bio.classList.remove('hidden');
 }

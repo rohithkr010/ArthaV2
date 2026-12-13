@@ -4,19 +4,21 @@ import { TX } from './snapshot.js';
 import { buildStatements } from './billing.js';
 import { sumBy, sortBy, round1 } from './util.js';
 
-export const NO_FILTER = { categoryId: null, subCategoryId: null, paymentMethodId: null, cardId: null };
-export const filterIsEmpty = (f) => f.categoryId == null && f.subCategoryId == null && f.paymentMethodId == null && f.cardId == null;
+export const NO_FILTER = { categoryId: null, subCategoryId: null, paymentMethodId: null, cardId: null, fundingSourceId: null, paymentType: null };
+export const filterIsEmpty = (f) => f.categoryId == null && f.subCategoryId == null && f.paymentMethodId == null && f.cardId == null && f.fundingSourceId == null && !f.paymentType;
+/** Filters: payment CHANNEL / method, actual FUNDING SOURCE (any bank account, card...), payment TYPE (upi, cash, bank, ...) and individual credit card. */
 export const filterMatches = (f, e) => (f.categoryId == null || e.categoryId === f.categoryId) && (f.subCategoryId == null || e.subCategoryId === f.subCategoryId)
-  && (f.paymentMethodId == null || e.paymentMethodId === f.paymentMethodId) && (f.cardId == null || e.cardId === f.cardId);
+  && (f.paymentMethodId == null || e.paymentMethodId === f.paymentMethodId) && (f.cardId == null || e.cardId === f.cardId)
+  && (f.fundingSourceId == null || e.fundingId === f.fundingSourceId) && (!f.paymentType || e.paymentType === f.paymentType);
 
 /** Expenses and refunds as spending lines. A refund inherits category, sub-category and payment method from its original expense. */
 export function spendEntries(s) {
   const res = [];
   for (const t of s.txns) {
-    if (t.type === TX.expense) res.push({ txnId: t.id, date: t.date, isRefund: false, categoryId: t.categoryId, subCategoryId: t.subCategoryId, paymentMethodId: t.paymentMethodId, cardId: s.cardIdOfMethod(t.paymentMethodId), amountPaise: t.amountPaise });
+    if (t.type === TX.expense) res.push({ txnId: t.id, date: t.date, isRefund: false, categoryId: t.categoryId, subCategoryId: t.subCategoryId, paymentMethodId: t.paymentMethodId, fundingId: s.fundingOf(t), paymentType: s.pmById.get(t.paymentMethodId)?.type ?? '', cardId: s.cardIdOfTxn(t), amountPaise: t.amountPaise });
     else if (t.type === TX.refund && t.linkedTxnId != null && s.txById.has(t.linkedTxnId)) {
       const o = s.txById.get(t.linkedTxnId);
-      res.push({ txnId: t.id, date: t.date, isRefund: true, categoryId: o.categoryId, subCategoryId: o.subCategoryId, paymentMethodId: o.paymentMethodId, cardId: s.cardIdOfMethod(o.paymentMethodId), amountPaise: t.amountPaise });
+      res.push({ txnId: t.id, date: t.date, isRefund: true, categoryId: o.categoryId, subCategoryId: o.subCategoryId, paymentMethodId: o.paymentMethodId, fundingId: s.fundingOf(o), paymentType: s.pmById.get(o.paymentMethodId)?.type ?? '', cardId: s.cardIdOfTxn(o), amountPaise: t.amountPaise });
     }
   }
   return res;
@@ -27,8 +29,8 @@ export function cashEvents(s) {
   const ev = [];
   for (const t of s.txns) {
     if (t.type === TX.income) ev.push({ date: t.date, kind: 'income', signedPaise: t.amountPaise, refId: t.id, description: t.description });
-    else if (t.type === TX.expense && !s.isCardMethod(t.paymentMethodId)) ev.push({ date: t.date, kind: 'direct_expense', signedPaise: -t.amountPaise, refId: t.id, description: t.description });
-    else if (t.type === TX.refund && t.linkedTxnId != null && s.txById.has(t.linkedTxnId) && !s.isCardMethod(s.txById.get(t.linkedTxnId).paymentMethodId))
+    else if (t.type === TX.expense && !s.isCardTxn(t)) ev.push({ date: t.date, kind: 'direct_expense', signedPaise: -t.amountPaise, refId: t.id, description: t.description });
+    else if (t.type === TX.refund && t.linkedTxnId != null && s.txById.has(t.linkedTxnId) && !s.isCardTxn(s.txById.get(t.linkedTxnId)))
       ev.push({ date: t.date, kind: 'direct_refund', signedPaise: t.amountPaise, refId: t.id, description: t.description });
   }
   for (const p of s.payments) ev.push({ date: p.paymentDate, kind: 'card_payment', signedPaise: -p.amountPaise, refId: p.id, description: 'Credit card payment' });

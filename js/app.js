@@ -5,16 +5,19 @@ import { toast, spinner, fail, sheet } from './ui.js';
 import { renderSetup, renderLogin, renderLock } from './views/auth.js';
 import { init } from './local/app.js';
 import { dailyAutoBackup } from './backup.js';
+import { maybePromptEncryption } from './views/encryption.js';
 import { openTxnForm, openRefundForm, pickStatementToPay } from './forms.js';
 
 const NAV = [
   { id: 'dashboard', label: 'Dashboard', icon: '🏠' }, { id: 'transactions', label: 'Transactions', icon: '🧾' }, { id: 'cards', label: 'Credit Cards', icon: '💳' },
-  { id: 'budgets', label: 'Budgets', icon: '🎯' }, { id: 'reports', label: 'Reports', icon: '📊' }, { id: 'todos', label: 'To-Do List', icon: '✅' },
+  { id: 'accounts', label: 'Accounts', icon: '🏦' }, { id: 'budgets', label: 'Budgets', icon: '🎯' }, { id: 'reports', label: 'Reports', icon: '📊' }, { id: 'todos', label: 'To-Do List', icon: '✅' },
+  { id: 'notes', label: 'Notes', icon: '📝' }, { id: 'recurring', label: 'Recurring', icon: '🔁' }, { id: 'import', label: 'Import', icon: '📥' },
   { id: 'master', label: 'Master Settings', icon: '🗂️' }, { id: 'settings', label: 'App Settings', icon: '⚙️' },
 ];
+const MORE = ['accounts', 'notes', 'recurring', 'import', 'reports', 'todos', 'master', 'settings'];   // everything that is not in the bottom bar
 const VIEWS = {
   dashboard: () => import('./views/dashboard.js'), transactions: () => import('./views/transactions.js'), cards: () => import('./views/cards.js'), budgets: () => import('./views/budgets.js'),
-  reports: () => import('./views/reports.js'), todos: () => import('./views/todos.js'), master: () => import('./views/master.js'), settings: () => import('./views/settings.js'),
+  reports: () => import('./views/reports.js'), accounts: () => import('./views/accounts.js'), notes: () => import('./views/notes.js'), recurring: () => import('./views/recurring.js'), import: () => import('./views/import.js'), todos: () => import('./views/todos.js'), master: () => import('./views/master.js'), settings: () => import('./views/settings.js'),
 };
 const root = document.getElementById('app');
 let status = null, shellMounted = false, lockTimer = null, lastTouch = Date.now(), lastPing = 0, hiddenAt = null, cleanup = null, renderToken = 0;
@@ -29,7 +32,7 @@ async function boot() {
   if (status.state === 'none') return renderLogin(root, status, boot);
   if (status.state === 'locked') return showLock();
   try { await loadMeta(); } catch (e) { if (!e.handled) fail(e); return; }
-  mountShell(); startActivityWatch(); dailyAutoBackup().catch(() => {});
+  mountShell(); startActivityWatch(); dailyAutoBackup().catch(() => {}); maybePromptEncryption();
 }
 
 function showLock() {
@@ -80,7 +83,7 @@ function mountShell() {
 }
 
 function openMore() {
-  sheet('More', (close) => h('div', { class: 'list' }, NAV.filter((n) => ['reports', 'todos', 'master', 'settings'].includes(n.id)).map((n) =>
+  sheet('More', (close) => h('div', { class: 'list' }, NAV.filter((n) => MORE.includes(n.id)).map((n) =>
     h('a', { class: 'item', href: '#/' + n.id, style: { textDecoration: 'none', color: 'inherit' }, onclick: close }, h('span', { class: 'avatar' }, n.icon), h('span', { class: 'grow t' }, n.label)))));
 }
 
@@ -91,8 +94,8 @@ async function route() {
   if (def.id !== id) location.hash = '#/dashboard';
   document.getElementById('ttl').textContent = def.label;
   document.title = `${def.label} · Artha`;
-  document.querySelectorAll('[data-nav]').forEach((a) => a.classList.toggle('on', a.dataset.nav === def.id || (a.dataset.nav === 'more' && ['reports', 'todos', 'master', 'settings'].includes(def.id))));
-  document.querySelector('.fab').classList.toggle('hidden', ['master', 'settings', 'todos'].includes(def.id));
+  document.querySelectorAll('[data-nav]').forEach((a) => a.classList.toggle('on', a.dataset.nav === def.id || (a.dataset.nav === 'more' && MORE.includes(def.id))));
+  document.querySelector('.fab').classList.toggle('hidden', ['master', 'settings', 'todos', 'notes', 'recurring', 'accounts', 'import'].includes(def.id));
   const view = document.getElementById('view'); const token = ++renderToken;
   cleanup?.(); cleanup = null; view.replaceChildren(spinner());
   try {
@@ -107,9 +110,19 @@ async function route() {
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   const hadController = !!navigator.serviceWorker.controller;
   let reloaded = false;
-  // a new version took over: reload once so the screens run the new code (your data is untouched)
+  // a new version waits in the background; the user is told and chooses when to switch (a form being typed is never reloaded under them)
   navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadController && !reloaded) { reloaded = true; location.reload(); } });
-  addEventListener('load', () => navigator.serviceWorker.register('./sw.js').then((reg) => reg.update()).catch(() => {}));
+  const offerUpdate = (worker) => {
+    if (document.getElementById('update-banner')) return;
+    const bar = h('div', { id: 'update-banner', class: 'update-banner', role: 'status' }, h('span', null, 'A new version of Artha is ready.'),
+      h('button', { class: 'btn sm primary', onclick: () => worker.postMessage({ type: 'SKIP_WAITING' }) }, 'Update now'), h('button', { class: 'btn sm ghost', 'aria-label': 'Later', onclick: () => bar.remove() }, '\u2715'));
+    document.body.append(bar);
+  };
+  addEventListener('load', () => navigator.serviceWorker.register('./sw.js').then((reg) => {
+    if (reg.waiting && navigator.serviceWorker.controller) offerUpdate(reg.waiting);
+    reg.addEventListener('updatefound', () => { const w = reg.installing; w?.addEventListener('statechange', () => { if (w.state === 'installed' && navigator.serviceWorker.controller) offerUpdate(w); }); });
+    return reg.update();
+  }).catch(() => {}));
 }
 let deferredInstall = null;
 addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); deferredInstall = e; window.arthaInstall = async () => { deferredInstall.prompt(); await deferredInstall.userChoice; deferredInstall = null; window.arthaInstall = null; }; dispatchEvent(new Event('artha-install')); });

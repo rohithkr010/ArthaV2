@@ -4,10 +4,13 @@ import { TX, PM } from '../core/snapshot.js';
 import { buildStatements } from '../core/billing.js';
 import { balances, budgetLines } from '../core/ledger.js';
 import { buildReport } from '../core/reports.js';
+import { accountBalances } from '../core/accounts.js';
 import { NO_FILTER } from '../core/ledger.js';
 import { ApiException, fail, bad } from '../core/errors.js';
 import { sumBy, sortBy } from '../core/util.js';
 import { Store } from './store.js';
+import * as Money from '../core/money.js';
+import { dueTemplates, nextDateOf, FREQUENCIES } from '../core/recurring.js';
 import { Auth, TIMEOUT_CHOICES, DEFAULT_TIMEOUT, newRecoveryCode } from './auth.js';
 import * as F from './finance.js';
 
@@ -37,12 +40,14 @@ function refundsByOrig(s) { const m = new Map(); for (const t of s.txns) if (t.t
 function toDto(s, t, map, refunds) {
   const origin = t.type === TX.refund && t.linkedTxnId != null && s.txById.has(t.linkedTxnId) ? s.txById.get(t.linkedTxnId) : t;
   const pmId = t.type === TX.refund ? origin.paymentMethodId : t.paymentMethodId;
-  const cardId = s.cardIdOfMethod(pmId), sv = map.get(t.id), cat = origin.categoryId != null ? s.catById.get(origin.categoryId) : null;
+  const cardId = s.cardIdOfTxn(origin), sv = map.get(t.id), cat = origin.categoryId != null ? s.catById.get(origin.categoryId) : null;
+  const fid = t.type === TX.expense || t.type === TX.refund ? s.fundingOf(origin) : null;
   return {
     id: t.id, type: t.type, date: t.date, amountPaise: t.amountPaise, categoryId: origin.categoryId ?? null, category: cat?.name ?? '', categoryIcon: cat?.icon ?? null, categoryColor: cat?.color ?? null,
     subCategoryId: origin.subCategoryId ?? null, subCategory: s.subName(origin.subCategoryId), paymentMethodId: t.paymentMethodId ?? null, paymentMethod: s.pmName(t.paymentMethodId),
     toPaymentMethodId: t.toPaymentMethodId ?? null, toPaymentMethod: s.pmName(t.toPaymentMethodId), cardId: cardId ?? null, cardName: cardId != null ? s.cardById.get(cardId)?.name ?? null : null,
-    source: t.source ?? null, description: t.description, notes: t.notes ?? null, linkedTxnId: t.linkedTxnId ?? null, billDueDate: t.billDueDate ?? null,
+    source: t.source ?? null, description: t.description, notes: t.notes ?? null, linkedTxnId: t.linkedTxnId ?? null, billDueDate: t.billDueDate ?? null, fundingSourceId: t.fundingSourceId ?? null, fundingId: fid, fundingSource: s.pmName(fid), paymentChannel: s.pmName(t.paymentMethodId),
+    fundingUnresolved: t.type === TX.expense && s.isUnresolvedChannel(t), recurringKey: t.recurringKey ?? null,
     refundedPaise: t.type === TX.expense ? sumBy(refunds.get(t.id) ?? [], (r) => r.amountPaise) : 0, status: sv?.status ?? null, statementDate: sv?.statementDate ?? null, dueDate: sv?.dueDate ?? null,
   };
 }
@@ -55,7 +60,8 @@ function reportParams(q, t) {
   if (days > 366 * 5) throw bad('Choose a range of 5 years or less.');
   let gran = q.get('granularity') || '';
   if (!['day', 'week', 'month', 'year'].includes(gran)) gran = days <= 45 ? 'day' : days <= 200 ? 'week' : days <= 800 ? 'month' : 'year';
-  return { from, to, gran, filter: { categoryId: L(q.get('categoryId')), subCategoryId: L(q.get('subCategoryId')), paymentMethodId: L(q.get('paymentMethodId')), cardId: L(q.get('cardId')) } };
+  return { from, to, gran, filter: { categoryId: L(q.get('categoryId')), subCategoryId: L(q.get('subCategoryId')), paymentMethodId: L(q.get('paymentMethodId')), cardId: L(q.get('cardId')),
+      fundingSourceId: L(q.get('fundingSourceId')), paymentType: q.get('paymentType') || null } };
 }
 
 // ---------- reminders: card statements, recurring bills / EMIs, and timed tasks that are overdue or due soon ----------
@@ -111,6 +117,10 @@ route('POST', '/auth/settings', async ({ body }) => {
   if (!TIMEOUT_CHOICES.includes(body.lockTimeoutSeconds)) throw bad('Choose one of the offered timeouts.');
   await mutate((d) => { d.settings.lockTimeoutSeconds = body.lockTimeoutSeconds; }); return { ok: true };
 });
+route('GET', '/auth/encryption', () => ctx.auth.encryptionStatus());
+route('POST', '/auth/encryption/prepare', async () => ctx.auth.prepareEncryption());
+route('POST', '/auth/encryption/enable', async ({ body }) => ctx.auth.enableEncryption(body.pin, body.recoveryCode));
+route('POST', '/auth/recovery/regenerate', async ({ body }) => ctx.auth.regenerateRecoveryCode(body.pin));
 route('POST', '/auth/pin/change', async ({ body }) => { await ctx.auth.changePin(body.currentPin, body.newPin); return { ok: true }; });
 route('GET', '/auth/webauthn', () => ctx.auth.listCredentials());
 route('DELETE', '/auth/webauthn/:id', async ({ params }) => { await ctx.auth.removeCredential(idp(params)); return { ok: true }; });
@@ -120,7 +130,7 @@ route('GET', '/bootstrap', () => {
   return { today: today(), user: ctx.auth.user(), categories: s.categories, subCategories: s.subCategories, paymentMethods: s.paymentMethods, cards: s.cards,
     opening: { amountPaise: s.opening.amountPaise, effectiveMonth: s.opening.effectiveMonth, set: !!d.opening },
     settings: { warnPercent: s.settings.warnPercent, dueSoonDays: s.settings.dueSoonDays, theme: st.theme ?? 'system', lockTimeoutSeconds: st.lockTimeoutSeconds ?? DEFAULT_TIMEOUT,
-      lockTimeoutChoices: TIMEOUT_CHOICES, currency: 'INR', timezone: 'Asia/Kolkata' } };
+      lockTimeoutChoices: TIMEOUT_CHOICES, currency: 'INR', timezone: 'Asia/Kolkata', dashboard: st.dashboard ?? null } };
 });
 
 // master data
@@ -129,6 +139,7 @@ route('PUT', '/categories/:id', async ({ body, params }) => ({ id: await mutate(
 route('POST', '/subcategories', async ({ body }) => ({ id: await mutate((d) => F.saveSubCategory(ctx.store, d, null, body)) }));
 route('PUT', '/subcategories/:id', async ({ body, params }) => ({ id: await mutate((d) => F.saveSubCategory(ctx.store, d, idp(params), body)) }));
 route('POST', '/payment-methods', async ({ body }) => ({ id: await mutate((d) => F.savePaymentMethod(ctx.store, d, null, body)) }));
+route('GET', '/payment-methods/:id/usage', ({ params }) => ({ count: F.methodUsage(ctx.store.data, idp(params)) }));
 route('PUT', '/payment-methods/:id', async ({ body, params }) => ({ id: await mutate((d) => F.savePaymentMethod(ctx.store, d, idp(params), body)) }));
 route('POST', '/cards', async ({ body }) => ({ id: await mutate((d) => F.saveCard(ctx.store, d, null, body, today())) }));
 route('PUT', '/cards/:id', async ({ body, params }) => ({ id: await mutate((d) => F.saveCard(ctx.store, d, idp(params), body, today())) }));
@@ -138,6 +149,7 @@ route('PUT', '/settings', async ({ body }) => {
     if (body.warnPercent != null) { if (!(body.warnPercent >= 1 && body.warnPercent <= 100)) throw bad('Warning threshold must be 1-100%.'); d.settings.warnPercent = body.warnPercent; }
     if (body.dueSoonDays != null) { if (!(body.dueSoonDays >= 0 && body.dueSoonDays <= 30)) throw bad("'Due soon' window must be 0-30 days."); d.settings.dueSoonDays = body.dueSoonDays; }
     if (body.theme != null) { if (!['light', 'dark', 'system'].includes(body.theme)) throw bad('Unknown theme.'); d.settings.theme = body.theme; }
+    if (body.dashboard !== undefined) F.saveDashboardPrefs(d, body.dashboard);      // layout only: never touches a calculation
   }); return { ok: true };
 });
 route('PUT', '/opening-balance', async ({ body }) => { await mutate((d) => F.setOpeningBalance(d, body.amountPaise ?? 0, body.effectiveMonth ?? '')); return { ok: true }; });
@@ -153,6 +165,9 @@ route('GET', '/transactions', ({ q }) => {
   if (L(q.get('subCategoryId')) != null) rows = rows.filter((x) => x.subCategoryId === L(q.get('subCategoryId')));
   if (L(q.get('paymentMethodId')) != null) { const pm = L(q.get('paymentMethodId')); rows = rows.filter((x) => x.paymentMethodId === pm || x.toPaymentMethodId === pm || (x.type === TX.refund && s.txById.get(x.linkedTxnId)?.paymentMethodId === pm)); }
   if (L(q.get('cardId')) != null) rows = rows.filter((x) => x.cardId === L(q.get('cardId')));
+  if (L(q.get('fundingSourceId')) != null) rows = rows.filter((x) => x.fundingId === L(q.get('fundingSourceId')));
+  if (q.get('paymentType')) rows = rows.filter((x) => s.pmById.get(x.paymentMethodId)?.type === q.get('paymentType'));
+  if (q.get('unresolved') === '1') rows = rows.filter((x) => x.fundingUnresolved);
   const needle = (q.get('q') || '').trim().toLowerCase();
   if (needle) rows = rows.filter((x) => [x.description, x.notes, x.source, x.category, x.subCategory, x.paymentMethod, x.cardName, String(x.id), String(Number((x.amountPaise / 100).toFixed(2)))].some((v) => v && String(v).toLowerCase().includes(needle)));
   const asc = q.get('dir') === 'asc', sort = q.get('sort');
@@ -170,7 +185,39 @@ route('GET', '/transactions/:id', ({ params }) => {
 });
 route('POST', '/transactions', async ({ body }) => mutate((d) => F.saveTxn(ctx.store, d, null, body)));
 route('PUT', '/transactions/:id', async ({ body, params }) => mutate((d) => ({ id: F.saveTxn(ctx.store, d, idp(params), body).id })));
-route('DELETE', '/transactions/:id', async ({ params }) => { await mutate((d) => F.deleteTxn(d, idp(params))); return { ok: true }; });
+route('DELETE', '/transactions/:id', async ({ params }) => { await mutate((d) => F.deleteTxn(ctx.store, d, idp(params))); return { ok: true }; });
+
+// audit history: who changed what, when. Pure history: it never feeds a balance, a report or a statement.
+const AUDIT_FIELDS = [['date', 'Date'], ['amountPaise', 'Amount'], ['description', 'Description'], ['categoryId', 'Category'], ['subCategoryId', 'Sub-category'], ['paymentMethodId', 'Payment method'], ['fundingSourceId', 'Funding source'],
+  ['toPaymentMethodId', 'To account'], ['source', 'Income source'], ['notes', 'Notes'], ['billDueDate', 'Next due date']];
+function auditValue(s, field, v) {
+  if (v == null || v === '') return '\u2014';
+  if (field === 'amountPaise') return Money.format(v);
+  if (field === 'categoryId') return s.catName(v) || '#' + v;
+  if (field === 'subCategoryId') return s.subName(v) || '#' + v;
+  if (['paymentMethodId', 'fundingSourceId', 'toPaymentMethodId'].includes(field)) return s.pmName(v) || '#' + v;
+  return String(v);
+}
+function auditOut(s, e, exists) {
+  const changes = e.action === 'update' || e.action === 'reconcile' ? AUDIT_FIELDS.filter(([f]) => (e.before?.[f] ?? null) !== (e.after?.[f] ?? null)).map(([f, label]) => ({ field: label, from: auditValue(s, f, e.before?.[f]), to: auditValue(s, f, e.after?.[f]) })) : [];
+  const snap = e.action === 'delete' ? e.before : e.after, summary = snap ? { type: snap.type, date: snap.date, amountPaise: snap.amountPaise, description: snap.description || '', category: s.catName(snap.categoryId) } : null;
+  return { id: e.id, txnId: e.txnId, action: e.action, at: e.at, note: e.note ?? null, changes, summary, exists };
+}
+route('GET', '/transactions/:id/history', ({ params }) => {
+  const s = snapshot(), id = idp(params);
+  return sortBy(ctx.store.data.audit.filter((e) => e.txnId === id), [(e) => e.id, 'desc']).map((e) => auditOut(s, e, s.txById.has(id)));
+});
+route('GET', '/audit', ({ q }) => {
+  const s = snapshot(), limit = Math.min(500, parseInt(q.get('limit')) || 100), needle = (q.get('q') || '').toLowerCase();
+  return sortBy(ctx.store.data.audit, [(e) => e.id, 'desc']).map((e) => auditOut(s, e, s.txById.has(e.txnId)))
+    .filter((e) => !needle || `${e.action} ${e.summary?.description || ''} ${e.summary?.category || ''} ${e.txnId}`.toLowerCase().includes(needle)).slice(0, limit);
+});
+
+// accounts (bank + cash balances, by actual funding source) and funding reconciliation
+route('GET', '/accounts', ({ q }) => { const t = today(); const asOf = D.isDate(q.get('asOf')) ? q.get('asOf') : t; return accountBalances(snapshot(), asOf); });
+route('PUT', '/accounts/:id/opening', async ({ params, body }) => { await mutate((d) => F.setAccountOpening(d, idp(params), body.amountPaise ?? 0)); return { ok: true }; });
+route('GET', '/funding/unresolved', () => { const s = snapshot(), { map } = statementIndex(s, today()), refunds = refundsByOrig(s); return s.txns.filter((t) => t.type === TX.expense && s.isUnresolvedChannel(t)).map((t) => toDto(s, t, map, refunds)); });
+route('PUT', '/transactions/:id/funding', async ({ params, body }) => { await mutate((d) => F.setFundingSource(ctx.store, d, idp(params), body.fundingSourceId)); return { ok: true }; });
 
 // credit cards
 route('GET', '/statements', ({ q }) => {
@@ -182,7 +229,8 @@ route('GET', '/statements', ({ q }) => {
   const cards = s.cards.map((card) => {
     const mine = everyone.filter((v) => v.cardId === card.id);
     const billedOut = sumBy(mine.filter((v) => v.billed), (v) => v.outstandingPaise), unbilled = sumBy(mine.filter((v) => !v.billed), (v) => v.amountPaise);
-    return { card, billedOutstandingPaise: billedOut, unbilledPaise: unbilled, usedPaise: billedOut + unbilled, availableCreditPaise: card.limitPaise == null ? null : card.limitPaise - billedOut - unbilled };
+    // exactly two figures per card: what is still owed on generated statements (billed) and the net of purchases not yet on a statement (unbilled, estimated)
+    return { card, billedOutstandingPaise: billedOut, unbilledPaise: unbilled };
   });
   const byDue = (a) => sortBy(a, (v) => v.dueDate);
   return { today: t, month, nextMonth: next, cards, sections: {
@@ -227,6 +275,28 @@ route('POST', '/todos', async ({ body }) => ({ id: await mutate((d) => F.saveTod
 route('PUT', '/todos/:id', async ({ params, body }) => ({ id: await mutate((d) => F.saveTodo(ctx.store, d, idp(params), body)) }));
 route('DELETE', '/todos/:id', async ({ params }) => { await mutate((d) => F.deleteTodo(d, idp(params))); return { ok: true }; });
 
+// notes
+const noteOut = (n) => ({ id: n.id, title: n.title, content: n.content, pinned: !!n.pinned, createdAt: n.createdAt, updatedAt: n.updatedAt });
+route('GET', '/notes', ({ q }) => {
+  const needle = (q.get('q') || '').trim().toLowerCase();
+  const rows = ctx.store.data.notes.filter((n) => !needle || n.title.toLowerCase().includes(needle) || (n.content || '').toLowerCase().includes(needle));
+  return sortBy(rows, [(n) => (n.pinned ? 1 : 0), 'desc'], [(n) => n.updatedAt, 'desc']).map(noteOut);
+});
+route('GET', '/notes/:id', ({ params }) => { const n = ctx.store.data.notes.find((x) => x.id === idp(params)); if (!n) throw fail(404, 'not_found', 'Note not found.'); return noteOut(n); });
+route('POST', '/notes', async ({ body }) => ({ id: await mutate((d) => F.saveNote(ctx.store, d, null, body)) }));
+route('PUT', '/notes/:id', async ({ params, body }) => ({ id: await mutate((d) => F.saveNote(ctx.store, d, idp(params), body)) }));
+route('PUT', '/notes/:id/pin', async ({ params, body }) => { await mutate((d) => F.setNotePinned(d, idp(params), body.pinned)); return { ok: true }; });
+route('DELETE', '/notes/:id', async ({ params }) => { await mutate((d) => F.deleteNote(d, idp(params))); return { ok: true }; });
+
+// recurring transactions (templates; nothing is recorded unless the user says so)
+const recurOut = (r, t) => ({ ...r, nextDate: nextDateOf(r), overdue: !!nextDateOf(r) && nextDateOf(r) < t });
+route('GET', '/recurring', () => sortBy(ctx.store.data.recurring, (r) => (r.active ? 0 : 1), (r) => nextDateOf(r) || '9999-12-31').map((r) => recurOut(r, today())));
+route('POST', '/recurring', async ({ body }) => ({ id: await mutate((d) => F.saveRecurring(ctx.store, d, null, body)) }));
+route('PUT', '/recurring/:id', async ({ params, body }) => ({ id: await mutate((d) => F.saveRecurring(ctx.store, d, idp(params), body)) }));
+route('DELETE', '/recurring/:id', async ({ params }) => { await mutate((d) => F.deleteRecurring(d, idp(params))); return { ok: true }; });
+route('POST', '/recurring/:id/record', async ({ params, body }) => mutate((d) => F.recordRecurring(ctx.store, d, idp(params), body)));
+route('POST', '/recurring/:id/skip', async ({ params }) => { await mutate((d) => F.skipRecurring(d, idp(params))); return { ok: true }; });
+
 // dashboard & reports
 route('GET', '/dashboard', ({ q }) => {
   const s = snapshot(), t = today(), month = q.get('month') || D.monthKey(t);
@@ -237,7 +307,9 @@ route('GET', '/dashboard', ({ q }) => {
   const pending = sortBy(ctx.store.data.todos.filter((x) => x.date <= t && !x.done), (x) => x.date, (x) => x.time || '99:99', (x) => x.priority, (x) => x.id).slice(0, 10).map((x) => ({ id: x.id, date: x.date, time: x.time ?? '', title: x.title, priority: x.priority }));
   const recent = sortBy(s.txns, [(x) => x.date, 'desc'], [(x) => x.id, 'desc']).slice(0, 6), { map } = statementIndex(s, t), refunds = refundsByOrig(s);
   return { month, today: t, summary: rep.summary, balance: rep.balance, categories: rep.categories, subCategories: rep.subCategories, trend: rep.trend, methods: rep.methods, upcoming,
-    overdueCount: stmts.filter((v) => v.status === 'overdue').length, reminders: buildReminders(s, ctx.store.data.todos, t), budgets: rep.budgets, todosToday: pending, recent: recent.map((x) => toDto(s, x, map, refunds)) };
+    overdueCount: stmts.filter((v) => v.status === 'overdue').length, reminders: buildReminders(s, ctx.store.data.todos, t),
+    pinnedNotes: sortBy(ctx.store.data.notes.filter((n) => n.pinned), [(n) => n.updatedAt, 'desc']).map(noteOut), recurringDue: dueTemplates(ctx.store.data.recurring, t, s.settings.dueSoonDays).map((x) => recurOut(x.template, t)).map((r, i) => ({ ...r, level: r.overdue ? 'overdue' : 'soon' })),
+    accounts: accountBalances(s, D.endOfMonth(first)), budgets: rep.budgets, todosToday: pending, recent: recent.map((x) => toDto(s, x, map, refunds)) };
 });
 route('GET', '/reports', ({ q }) => { const p = reportParams(q, today()); return buildReport(snapshot(), p.from, p.to, p.filter, today(), p.gran); });
 

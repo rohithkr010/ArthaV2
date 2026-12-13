@@ -1,6 +1,6 @@
 import { h, fmt, fmt0, fdate, fdateShort, ymd, parseYmd, addDays, mondayOf, monthStart, monthEnd, addMonths, monthName, cap, weekday, dateInput } from '../util.js';
 import { get, qs, download } from '../api.js';
-import { state, cats, subsOf, pms } from '../state.js';
+import { state, cats, subsOf, pms, PM_TYPES } from '../state.js';
 import { options, skeletons, empty, chip, toast, fail, segmented } from '../ui.js';
 import { donut, legend, bars, line, progress, PALETTE } from '../charts.js';
 import { txnRow } from './dashboard.js';
@@ -10,7 +10,7 @@ import { openStatementDetail } from './cards.js';
 const TABS = [['overview', 'Overview'], ['income', 'Income'], ['expense', 'Expenses'], ['category', 'Categories'], ['sub', 'Sub-categories'], ['method', 'Payment methods'], ['budget', 'Budget vs actual'],
   ['stmts', 'Card statements'], ['current', 'Card dues · this month'], ['next', 'Card dues · next month'], ['upcoming', 'Upcoming payments'], ['refunds', 'Refunds'], ['cash', 'Cash flow'], ['avail', 'Available balance']];
 
-const P = { preset: 'month', anchor: null, from: '', to: '', categoryId: '', subCategoryId: '', paymentMethodId: '', cardId: '', tab: 'overview' };
+const P = { preset: 'month', anchor: null, from: '', to: '', categoryId: '', subCategoryId: '', paymentMethodId: '', cardId: '', fundingSourceId: '', paymentType: '', tab: 'overview' };
 
 function range() {
   const a = P.anchor || (P.anchor = state.today);
@@ -23,7 +23,7 @@ function range() {
 const label = ([f, t]) => P.preset === 'day' ? fdate(f) : P.preset === 'week' ? `${fdate(f)} – ${fdate(t)}` : P.preset === 'month' ? monthName(f.slice(0, 7)) : P.preset === 'year' ? f.slice(0, 4) : `${fdate(f)} – ${fdate(t)}`;
 const step = (n) => { const a = P.anchor; P.anchor = P.preset === 'day' ? addDays(a, n) : P.preset === 'week' ? addDays(a, 7 * n) : P.preset === 'month' ? addMonths(a.slice(0, 7), n) + '-01' : `${Number(a.slice(0, 4)) + n}-01-01`; };
 const gran = () => ({ day: 'day', week: 'day', month: 'day', year: 'month' })[P.preset] || '';
-const params = () => { const [from, to] = range(); return { from, to, granularity: gran(), categoryId: P.categoryId, subCategoryId: P.subCategoryId, paymentMethodId: P.paymentMethodId, cardId: P.cardId }; };
+const params = () => { const [from, to] = range(); return { from, to, granularity: gran(), categoryId: P.categoryId, subCategoryId: P.subCategoryId, paymentMethodId: P.paymentMethodId, cardId: P.cardId, fundingSourceId: P.fundingSourceId, paymentType: P.paymentType }; };
 
 export async function render(root) {
   const out = h('div', { class: 'stack lg' }), head = h('div', { class: 'stack' }), exportBar = h('div', { class: 'rpt-export' });
@@ -48,14 +48,16 @@ export async function render(root) {
       nav.append(h('div', { class: 'row grow' }, fi, h('span', null, 'to'), ti));
     } else nav.append(h('button', { class: 'btn sm', 'aria-label': 'Previous period', onclick: () => { step(-1); load(); } }, '‹'), periodLbl, h('button', { class: 'btn sm', 'aria-label': 'Next period', onclick: () => { step(1); load(); } }, '›'), h('button', { class: 'btn sm', onclick: () => { P.anchor = state.today; load(); } }, 'Today'));
   }
-  const cat = h('select', { 'aria-label': 'Category' }), sub = h('select', { 'aria-label': 'Sub-category' }), pm = h('select', { 'aria-label': 'Payment method' }), card = h('select', { 'aria-label': 'Credit card' });
+  const cat = h('select', { 'aria-label': 'Category' }), sub = h('select', { 'aria-label': 'Sub-category' }), pm = h('select', { 'aria-label': 'Payment channel / method' }), card = h('select', { 'aria-label': 'Credit card' }), fund = h('select', { 'aria-label': 'Funding source' }), ptype = h('select', { 'aria-label': 'Payment type' });
   const fillSub = () => options(sub, P.categoryId ? subsOf(P.categoryId, false).map((s) => ({ value: s.id, label: s.name })) : [], { placeholder: 'All sub-categories', value: P.subCategoryId });
   options(cat, cats(false).map((c) => ({ value: c.id, label: c.name })), { placeholder: 'All categories', value: P.categoryId }); fillSub();
-  options(pm, pms({ activeOnly: false }).map((p) => ({ value: p.id, label: p.name })), { placeholder: 'All payment methods', value: P.paymentMethodId });
+  options(pm, pms({ activeOnly: false }).map((p) => ({ value: p.id, label: p.name })), { placeholder: 'All payment channels / methods', value: P.paymentMethodId });
+  options(fund, state.meta.paymentMethods.filter((p) => ['bank', 'cash', 'debit_card', 'credit_card'].includes(p.type)).map((p) => ({ value: p.id, label: p.name })), { placeholder: 'All funding sources (accounts, cards)', value: P.fundingSourceId });
+  options(ptype, Object.entries(PM_TYPES).map(([value, label]) => ({ value, label })), { placeholder: 'All payment types', value: P.paymentType });
   options(card, state.meta.cards.map((c) => ({ value: c.id, label: c.name })), { placeholder: 'All credit cards', value: P.cardId });
   cat.addEventListener('change', () => { P.categoryId = cat.value; P.subCategoryId = ''; fillSub(); load(); }); sub.addEventListener('change', () => { P.subCategoryId = sub.value; load(); });
-  pm.addEventListener('change', () => { P.paymentMethodId = pm.value; load(); }); card.addEventListener('change', () => { P.cardId = card.value; load(); });
-  const clearF = h('button', { class: 'btn sm ghost', onclick: () => { Object.assign(P, { categoryId: '', subCategoryId: '', paymentMethodId: '', cardId: '' }); cat.value = pm.value = card.value = ''; fillSub(); load(); } }, 'Clear filters');
+  pm.addEventListener('change', () => { P.paymentMethodId = pm.value; load(); }); fund.addEventListener('change', () => { P.fundingSourceId = fund.value; load(); }); ptype.addEventListener('change', () => { P.paymentType = ptype.value; load(); }); card.addEventListener('change', () => { P.cardId = card.value; load(); });
+  const clearF = h('button', { class: 'btn sm ghost', onclick: () => { Object.assign(P, { categoryId: '', subCategoryId: '', paymentMethodId: '', cardId: '', fundingSourceId: '', paymentType: '' }); cat.value = pm.value = card.value = fund.value = ptype.value = ''; fillSub(); load(); } }, 'Clear filters');
 
   const tabs = h('div', { class: 'seg', role: 'tablist', style: { flexWrap: 'nowrap' } }, TABS.map(([k, l]) => h('button', { role: 'tab', class: P.tab === k ? 'on' : '', dataset: { k }, onclick: (e) => { P.tab = k; tabs.querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.k === k)); drill = null; if (rep) drawTab(); } }, l)));
 
@@ -68,7 +70,7 @@ export async function render(root) {
   }
 
   head.append(h('div', { class: 'row between wrap' }, h('h1', null, 'Reports'), presets), h('div', { class: 'card stack sm' }, nav,
-    h('div', { class: 'rpt-filters' }, cat, sub, pm, card), h('div', { class: 'rpt-foot' }, h('span', { class: 'small muted' }, 'Filters apply to spending, refunds and transactions.'), clearF), exportBar), h('div', { class: 'scroll-x' }, tabs));
+    h('div', { class: 'rpt-filters' }, cat, sub, pm, fund, ptype, card), h('div', { class: 'rpt-foot' }, h('span', { class: 'small muted' }, 'Filters apply to spending, refunds and transactions.'), clearF), exportBar), h('div', { class: 'scroll-x' }, tabs));
   root.append(head, out); drawNav(); await load();
 }
 

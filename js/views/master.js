@@ -1,5 +1,5 @@
 import { h, fmt0, toPaise, rupeesStr } from '../util.js';
-import { post, put } from '../api.js';
+import { get, post, put } from '../api.js';
 import { state, loadMeta, PM_TYPES } from '../state.js';
 import { sheet, field, options, chip, empty, toast, fail, segmented } from '../ui.js';
 import { PALETTE } from '../charts.js';
@@ -57,20 +57,53 @@ function subForm(cat, s, done) {
 }
 
 // ------------------------------------------------------------------ payment methods
+const KIND_NOTE = { upi: 'Payment channel · paid from a funding source', tap_pay: 'Payment channel · paid from a funding source' };
 function methodsTab(redraw) {
-  const list = state.meta.paymentMethods;
+  const list = state.meta.paymentMethods, byId = (id) => list.find((p) => p.id === id);
   return h('div', { class: 'stack' }, h('div', { class: 'row between' }, h('h2', null, 'Payment methods'), h('button', { class: 'btn primary sm', onclick: () => methodForm(null, redraw) }, '+ Payment method')),
-    h('div', { class: 'card' }, list.length ? h('div', { class: 'list' }, list.map((p) => h('div', { class: 'item', style: { cursor: 'default', opacity: p.active ? 1 : .6 } },
-      h('span', { class: 'avatar' }, { cash: '💵', upi: '📲', bank: '🏦', debit_card: '💳', credit_card: '💳', other: '🧾' }[p.type]), h('div', { class: 'grow' }, h('div', { class: 't' }, p.name), h('div', { class: 's' }, PM_TYPES[p.type] + (p.type === 'credit_card' ? ' · managed under Credit cards' : '') + (p.active ? '' : ' · inactive'))),
-      p.type === 'credit_card' ? null : h('button', { class: 'btn sm ghost', onclick: () => methodForm(p, redraw) }, '✎'), p.type === 'credit_card' ? null : toggleBtn(p, '/payment-methods/' + p.id, redraw)))) : empty('💳', 'No payment methods')));
+    h('div', { class: 'alert' }, 'Bank accounts and cash hold your money. UPI apps and Tap & Pay are only payment channels: each payment is funded by a bank account, debit card or credit card that you choose when you record it.'),
+    h('div', { class: 'card' }, list.length ? h('div', { class: 'list' }, list.map((p) => {
+      const sub = [PM_TYPES[p.type], KIND_NOTE[p.type], p.bank, p.type === 'debit_card' && p.linkedAccountId ? 'linked to ' + (byId(p.linkedAccountId)?.name || '?') : null,
+        p.type === 'credit_card' ? 'managed under Credit cards' : null, p.description, p.active ? null : 'inactive'].filter(Boolean).join(' · ');
+      return h('div', { class: 'item', style: { cursor: 'default', opacity: p.active ? 1 : .6 } },
+        h('span', { class: 'avatar' }, { cash: '💵', upi: '📲', tap_pay: '📶', bank: '🏦', debit_card: '💳', credit_card: '💳', other: '🧾' }[p.type]),
+        h('div', { class: 'grow' }, h('div', { class: 't' }, p.name), h('div', { class: 's', style: { whiteSpace: 'normal' } }, sub)),
+        h('button', { class: 'btn sm ghost', 'aria-label': 'Edit ' + p.name, onclick: () => (p.type === 'credit_card' && p.cardId ? cardForm(state.meta.cards.find((c) => c.id === p.cardId), redraw) : methodForm(p, redraw)) }, '✎'),
+        p.type === 'credit_card' ? null : toggleBtn(p, '/payment-methods/' + p.id, redraw));
+    })) : empty('💳', 'No payment methods')));
 }
-function methodForm(p, done) {
+async function methodForm(p, done) {
+  let used = 0; if (p) { try { used = (await get('/payment-methods/' + p.id + '/usage')).count; } catch { /* ignore */ } }
   sheet(p ? 'Edit payment method' : 'New payment method', (close) => {
-    const name = h('input', { type: 'text', maxlength: 60, value: p?.name || '', placeholder: 'e.g. Google Pay, Personal Bank Account' }), type = h('select', { disabled: !!p });
-    options(type, Object.entries(PM_TYPES).map(([value, label]) => ({ value, label })), { value: p?.type || 'upi' });
+    const name = h('input', { type: 'text', maxlength: 60, value: p?.name || '', placeholder: 'e.g. Google Pay, HDFC Savings, Google Wallet Tap & Pay' });
+    const type = h('select', { disabled: !!p && used > 0 });
+    options(type, Object.entries(PM_TYPES).map(([value, label]) => ({ value, label })), { value: p?.type || 'bank' });
+    const bank = h('input', { type: 'text', maxlength: 60, value: p?.bank || '', placeholder: 'e.g. HDFC Bank (optional)' });
+    const desc = h('input', { type: 'text', maxlength: 200, value: p?.description || '', placeholder: 'Optional' });
+    const link = h('select'); options(link, state.meta.paymentMethods.filter((x) => x.type === 'bank' && (x.active || x.id === p?.linkedAccountId)).map((x) => ({ value: x.id, label: x.name })), { placeholder: 'Not linked', value: p?.linkedAccountId });
+    const opening = h('input', { type: 'text', inputmode: 'decimal', value: p?.openingPaise ? rupeesStr(p.openingPaise) : '', placeholder: '0.00' });
+    const active = h('input', { type: 'checkbox', checked: p ? p.active : true });
     const msg = h('div', { class: 'alert err hidden' });
-    return h('div', { class: 'stack' }, field('Name', name), field('Type', type, { hint: 'Choose Credit Card to set up a card with its statement and due days (it becomes a payment method automatically).' }), msg,
-      h('button', { class: 'btn primary block', onclick: async (e) => { if (!p && type.value === 'credit_card') { close(); cardForm(null, done); return; } e.currentTarget.disabled = true; try { p ? await put('/payment-methods/' + p.id, { name: name.value }) : await post('/payment-methods', { name: name.value, type: type.value }); toast('Saved', 'ok'); close(); done(); } catch (er) { if (!er.handled) { msg.textContent = er.message; msg.classList.remove('hidden'); } e.currentTarget.disabled = false; } } }, 'Save'));
+    const fLink = field('Linked bank account', link, { hint: 'A debit card spends from this bank account (counted once, never twice).' }), fOpen = field('Opening balance (₹)', opening, { hint: 'The part of your opening balance that sits in this account. Used only for this account’s balance.' }), fBank = field('Bank name', bank);
+    const note = h('div', { class: 'alert' });
+    const sync = () => {
+      const t = type.value;
+      fLink.classList.toggle('hidden', t !== 'debit_card'); fOpen.classList.toggle('hidden', !['bank', 'cash'].includes(t));
+      note.textContent = t === 'upi' || t === 'tap_pay' ? 'This is a payment CHANNEL. It keeps no balance and no liability: when you pay with it you choose the funding source (bank account, debit card or credit card).'
+        : t === 'credit_card' ? 'Choose Save to open the credit card form, where you set the statement day and payment due day.' : t === 'bank' ? 'Bank accounts can be used for transfers, income and paying credit card bills.' : '';
+      note.classList.toggle('hidden', !note.textContent);
+    };
+    type.addEventListener('change', sync); sync();
+    return h('div', { class: 'stack' }, field('Name', name), field('Type', type, { hint: p && used > 0 ? `The type is locked because ${used} record${used === 1 ? ' uses' : 's use'} this method. Edit its details, or create a new method.` : 'The type can be changed only while nothing uses this method.' }), note, fBank, fLink, fOpen, field('Description', desc),
+      h('label', { class: 'check' }, active, h('span', null, h('b', null, 'Active'), h('span', { class: 'small muted', style: { display: 'block' } }, 'Inactive methods are hidden from new entries. All historical transactions keep working.'))), msg,
+      h('button', { class: 'btn primary block', onclick: async (e) => {
+        if (!p && type.value === 'credit_card') { close(); cardForm(null, done); return; }
+        const op = ['bank', 'cash'].includes(type.value) && opening.value.trim() ? toPaise(opening.value.replace('-', '')) : 0, neg = opening.value.trim().startsWith('-');
+        if (op == null) { msg.textContent = 'Enter a valid opening balance.'; msg.classList.remove('hidden'); return; }
+        e.currentTarget.disabled = true;
+        const body = { name: name.value, type: type.value, bank: bank.value, description: desc.value, active: active.checked, linkedAccountId: type.value === 'debit_card' ? (+link.value || null) : null, openingPaise: neg ? -op : op };
+        try { p ? await put('/payment-methods/' + p.id, body) : await post('/payment-methods', body); toast('Saved', 'ok'); close(); done(); }
+        catch (er) { if (!er.handled) { msg.textContent = er.message; msg.classList.remove('hidden'); } e.currentTarget.disabled = false; } } }, 'Save'));
   });
 }
 

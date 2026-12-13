@@ -14,11 +14,24 @@ powershell -File serve.ps1 -Port 5090      # run inside this folder
 # or:  npx serve .   /   python -m http.server 5090
 ```
 Open `http://localhost:5090/` (real data) or `http://localhost:5090/?demo` (demo data, PIN `246810`).
-Run the automated tests by opening **`/tests/index.html`**; the summary line shows e.g. `49 / 49 passed`.
+Run the automated tests by opening **`/tests/index.html`**; the summary line shows `84 / 84 passed` (a few tests use the real 600,000-iteration key derivation and take a few seconds).
 
 ## Features
-Dashboard with 12 summary cards, month/year picker, charts and a balance breakdown · income, expense, refund and transfer entry · category / sub-category / payment-method / credit-card masters (activate/deactivate, icons, colours; nothing hard-coded) · credit card billing-cycle engine with statements, due dates, manual corrections, statuses and full-statement payments · budgets (overall, category, sub-category) · reports with drill-down and filters · **Excel (.xlsx)** summary / detailed / complete exports · **PDF** report via the browser's *Save as PDF* · daily to-do list · PIN lock with biometric unlock, auto-lock, recovery code · light/dark theme · installable, works offline · backup & restore (also available on the sign-in screen) · **dashboard reminders** for card bills, EMIs / insurance / bills with a due date (set per category or sub-category in Master Settings) and timed to-do tasks · dates shown as dd/MMM/yyyy (e.g. 22/Jul/2026).
+Dashboard with 12 summary cards, month/year picker, charts and a balance breakdown · income, expense, refund and bank-to-bank **transfer** entry (one *Add Income / Expense* button, plus *Transfer Amount*) · category / sub-category / payment-method / credit-card masters (activate/deactivate, **edit**, icons, colours; nothing hard-coded) · credit card billing-cycle engine with statements, due dates, manual corrections, statuses and full-statement payments; each card shows only **Billed** (confirmed, unpaid) and **Unbilled** (estimated) · budgets · reports with drill-down and filters · **Excel (.xlsx)** exports · **PDF** via *Save as PDF* · daily to-do list · PIN lock with biometric unlock, auto-lock, recovery code · light/dark theme · installable, works offline · dd/MMM/yyyy dates.
 
+**New in V2**
+* **Payment channel vs funding source.** UPI (Google Pay, PhonePe…) and *Tap & Pay* are *channels*: they hold no balance and no liability. The entry form asks for the **Funding source** (active bank account, debit card or credit card). A UPI expense funded by a credit card becomes that card's liability in the right billing cycle; funded by a bank account it reduces that account; it is one expense, never counted twice. A debit card is linked to a bank account, which bears the effect. Old UPI transactions without a funding source are **not guessed**: they stay *Unresolved*, are flagged, and can be reconciled one by one (Accounts → Funding sources to reconcile).
+* **Accounts** screen: per bank/cash account opening balance, credits, debits, transfers in/out and current balance. Per-account opening balances are *allocations of the existing opening balance* (an "Unassigned" row holds the remainder), so the total always equals overall Actual Cash and nothing is duplicated.
+* **Transfers**: bank account to a different bank account only; not income, not expense; both sides in one atomic save.
+* **Inactive payment methods** are rejected by the business layer for new income, expenses, transfers, funding sources and card-bill payments; hidden from dropdowns; history untouched; an old transaction keeps its inactive method while you edit other fields; they can be reactivated.
+* **Payment method editing** keeps the id; the type is locked when records or liabilities use the method; card billing changes apply from the next cycle (billed statements are frozen).
+* **Notes** (create / edit / delete / search / pin to the dashboard) – independent of finances, included in backups.
+* **Recurring transactions**: templates (daily / weekly / monthly / yearly, start/end date, reminder). They never post by themselves: the dashboard lists what is due and you *Record*, *Modify* or *Skip*; each occurrence can be recorded once.
+* **Audit history** for every transaction (created / changed with old and new values / deleted); deleted transactions never count in balances.
+* **Customizable dashboard**: show/hide and reorder sections, restore defaults; saved on the device.
+* **Import** from `.xlsx` / `.csv`: template download, column mapping, preview with row-level messages, duplicate detection, resolution of unknown categories / methods / funding sources (never created silently), one atomic commit, result summary.
+* **Backup v2**: last backup time, optional passphrase encryption, schema version, strict validation, restore preview with record counts, warning before replacing data, duplicate-restore protection, older (v1) backups still accepted.
+* **Encryption at rest** (AES-256-GCM, wrapped keys, PIN / recovery code / optional hardware-bound biometric key). Design, migration and limits: **[SECURITY.md](SECURITY.md)**.
 ## Architecture
 ```
 index.html, css/, icons/, manifest.webmanifest, sw.js        PWA shell (service worker caches every file; works offline)
@@ -31,12 +44,16 @@ tests/        in-browser test runner
 ```
 All numbers on every screen, in the PDF and in Excel come from `js/core/reports.js`, so they reconcile. Aggregates are never stored — they are recomputed from the transactions — so editing or deleting history automatically corrects all later months.
 
+See also: [SECURITY.md](SECURITY.md).
+
 ## Data model (IndexedDB database `artha`, object store `kv`; one record per collection)
-`categories`, `subCategories`, `paymentMethods`, `cards`, `txns` (income / expense / refund / transfer; refunds link to their expense), `statementRows` (frozen billing cycles with manual overrides), `payments` (card payments), `budgets` (scope overall / category / subcategory), `todos`, `opening` (opening balance), `settings`, `auth` (PIN hash, recovery hash, biometric credentials). Money is **integer paise**; floating point is never used for balances. Dates are `yyyy-MM-dd` strings.
+`categories`, `subCategories` (optional `trackDue`), `paymentMethods` (`type`: cash, upi, bank_account, debit_card, credit_card, tap_pay, other; `linkedAccountId`, `bankName`, `description`, `openingPaise`), `cards`, `txns` (income / expense / refund / transfer; `paymentMethodId` is the **payment channel**, `fundingSourceId` the **actual funding source**, `recurringKey`, `dueDate`), `statementRows` (frozen billing cycles with manual overrides), `payments` (card payments), `budgets`, `todos`, `notes`, `recurring`, `audit`, `opening` (overall opening balance), `seq`, `settings` (incl. dashboard layout), `meta` (`schema`), `auth`, `vault` (wrapped keys). Money is **integer paise**; no floating point. Dates are `yyyy-MM-dd` strings.
 Every save is **atomic**: the change is validated and applied to an in-memory copy, then all changed collections are written in one IndexedDB transaction; on any error the previous state is restored. Duplicate submissions are blocked with client request ids.
 
+### Schema versions and migration
+`meta.schema` = **2**. `migrate()` runs on every open and on restore. It is idempotent (safe to retry) and only *adds* neutral defaults: empty `notes` / `recurring` / `audit`, `trackDue` flags on the standard bills, `fundingSourceId: null` on transactions, dashboard defaults. It never deletes or rewrites existing records or ids, never invents funding sources, and flags UPI transactions with no funding source as *Unresolved*. Existing opening balances stay as one overall figure until you allocate them to accounts. Old v1 backups are upgraded on restore the same way. Encryption is a separate, verified, opt-in migration (SECURITY.md §3).
 ## Financial rules
-* **Actual Cash** = opening + income + direct-expense refunds − direct expenses − card payments (by payment date).
+* **Actual Cash** = opening + income + direct-expense refunds − direct expenses − card payments (by payment date). A *direct* expense is one whose **funding source** is a bank account, cash or debit card; a UPI / Tap & Pay payment is direct or card depending on its funding source. Transfers move money between accounts and change nothing overall. Individual account balances always add up to Actual Cash (Unassigned row included).
 * **Current Available** = Actual Cash − unpaid card dues due this month − overdue dues.
 * **Estimated Future** = Current Available − unpaid dues due next month (confirmed statements and known unbilled purchases). No assumed income or spending.
 * A card purchase is *spending* on its transaction date; it affects cash only when the bill is *paid*. A bill payment is never an expense, so nothing is deducted twice. Refunds and transfers are not income. Closing cash carries into the next month; unpaid dues stay until settled.
@@ -48,14 +65,14 @@ There is no server, so protection is **app-level and device-level**, not server-
 * The PIN is never stored: only a salted PBKDF2-SHA256 hash (210,000 iterations). The keypad signs you in by itself as soon as the last digit of your PIN is entered (Artha remembers only the PIN's length for this; accounts created earlier learn it after one normal sign-in). Weak PINs are rejected; 5 wrong attempts trigger an increasing lockout; the app locks after inactivity, when you switch away for too long, or manually; the one-time recovery code is hashed too and rotates when used.
 * Biometric unlock uses real WebAuthn (platform authenticator) and verifies the signature locally against the stored public key.
 * **Restoring a backup on a device that already holds an account requires the recovery code (not the PIN) when the app is locked or signed out**, so someone holding the phone cannot overwrite your data. Wrong attempts count towards the normal PIN lockout. (On a new, empty device nothing is asked.) When you create your account, you must save the recovery code as a file in a place you choose (Save-as dialog, share sheet or download) before the account is created.
-* **The lock keeps people out of the app; it does not encrypt the stored data.** Someone with full access to your unlocked device, its browser profile or a backup file could read the data. Use your phone's own screen lock/encryption, and keep backup files private.
+* **Data is encrypted at rest** (AES-256-GCM, random data key wrapped by your PIN, your recovery code and optionally your phone's hardware-bound biometric secret). Existing accounts are migrated by a verified, atomic, opt-in step; new accounts are encrypted from the start. Read the honest limits in [SECURITY.md](SECURITY.md): a short PIN can be brute-forced offline by someone who copies the browser profile, restoring a backup writes readable data until you enable encryption again, and not every device supports hardware-bound biometric keys.
 * No card numbers, CVVs or bank credentials are stored (only an optional last four digits). The app makes no network requests, loads no third-party code and sets a strict Content-Security-Policy. User text is never inserted as HTML, and spreadsheet cells that start with `= + - @` are written as quoted text so they cannot run as formulas.
 
 ## Exports
 **Excel:** `Financial Summary`, `Category Summary`, `Sub-category Summary` (category subtotals, grand total adds subtotals only), `Transaction Details` (one traceable row per transaction), `Refund Details`, `Credit Card Payments`, `Credit Card Dues` (current vs next month, confirmed vs estimated), `Income Details`, `Payment Method Summary`, `Budget Summary`, `Cash Flow`, plus one sheet per category generated from the master. Native numbers/dates, currency formats, frozen headers, auto-filters, formulas with cached values, conditional formatting for exceeded budgets and overdue payments. **PDF:** a print-ready report opened in the browser's print dialog — choose *Save as PDF* (the browser, not the app, produces the file).
 
 ## Deployment
-Upload this folder's contents to any static host. GitHub Pages: see INSTALL-ON-PHONE.md. Paths are relative, so it works under `https://user.github.io/repo/`. Bump `VERSION` in `sw.js` when you change files so installed copies refresh (the service worker revalidates every file with the server, because GitHub Pages otherwise lets browsers reuse old files for ~10 minutes). *App Settings → Check for updates* forces a refresh and shows the running version.
+Upload this folder's contents to any static host. GitHub Pages: see INSTALL-ON-PHONE.md. Paths are relative, so it works under `https://user.github.io/repo/`. Bump `VERSION` in `sw.js` (now `artha-v10`) and list any new file in its `SHELL` array (a test fails if you forget) so installed copies refresh. A new version now **waits** and an *Update now* banner appears, so a form you are typing in is never reloaded under you (the service worker revalidates every file with the server, because GitHub Pages otherwise lets browsers reuse old files for ~10 minutes). *App Settings → Check for updates* forces a refresh and shows the running version.
 
 ## Assumptions and limitations
 * Data is per device and per browser profile; use backup/restore to move or protect it. Browsers can evict storage under extreme pressure; the app asks for persistent storage, and backups remain the real safeguard.
@@ -64,5 +81,22 @@ Upload this folder's contents to any static host. GitHub Pages: see INSTALL-ON-P
 * Reminders are in-app (shown on the dashboard when you open Artha). A web app cannot reliably alert you while it is closed, so there are no background push notifications.
 * Bill reminders: the most recent expense in a category/sub-category that has *Track a due date* switched on carries an optional *Next due date*; when it is overdue or within the ''due soon'' window (App Settings) it appears on the dashboard until you record the next payment.
 * PDF is produced through the browser's print dialog rather than generated as a file by the app.
-* Real fingerprint/face unlock needs HTTPS (or localhost) and a device authenticator; it could not be exercised in the automated tests. The Excel files are validated as well-formed OOXML by the tests but could not be opened in Microsoft Excel here.
+* Biometric unlock with a hardware key (WebAuthn PRF) depends on the phone and browser and was exercised only with a simulated authenticator; the real fingerprint/face path, installed-PWA behaviour and the update banner on a real phone have **not** been tested. Real fingerprint/face unlock needs HTTPS (or localhost) and a device authenticator; it could not be exercised in the automated tests. The Excel files are validated as well-formed OOXML by the tests but could not be opened in Microsoft Excel here.
 * The service worker could not be registered in the embedded test browser used during development, so offline behaviour and install prompts were not exercised there; the worker's code and file list were validated.
+
+* Importing: a file is limited to 5,000 rows; Excel reading supports plain .xlsx workbooks (first sheet), not macros or password-protected files.
+* Credit-card transactions funded through a channel are assigned to the card's billing cycle by their date, like any card purchase.
+
+## Manual testing checklist (on a real phone, after deploying)
+1. Open the site, install it, open from the icon; create an account and save the recovery code file.
+2. Add an expense with Google Pay -> *Funding source* appears and is required; try a credit card and a bank account.
+3. Transfer between two bank accounts; confirm the dashboard totals do not change.
+4. Deactivate a payment method; it disappears from new-entry dropdowns, old transactions remain.
+5. Add a note, pin it; see it on the dashboard; unpin.
+6. Create a recurring item; Record / Modify / Skip from the dashboard.
+7. Customize the dashboard (hide, reorder, restore).
+8. Import the CSV template with one wrong row; check the row message; confirm import; import again -> duplicates.
+9. Export an encrypted backup; restore it on a cleared browser (preview, counts, warning).
+10. Settings -> Data encryption: enable it (existing account), close the app, reopen, sign in; try biometric unlock and read the on-screen message.
+11. Airplane mode: close and reopen the app.
+12. Publish a new version; confirm the *Update now* banner appears.

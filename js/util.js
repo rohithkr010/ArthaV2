@@ -91,3 +91,11 @@ export function dateInput({ value = '', clearable = false, style, ...attrs } = {
   sync();
   return wrap;
 }
+
+/** An ISO timestamp (UTC) shown in India time as dd/MMM/yyyy h:mm AM/PM. */
+export function fdatetime(iso) {
+  if (!iso) return '';
+  const t = new Date(Date.parse(iso) + 330 * 60000); if (Number.isNaN(t.getTime())) return '';
+  const day = `${t.getUTCFullYear()}-${pad(t.getUTCMonth() + 1)}-${pad(t.getUTCDate())}`;
+  return `${fdate(day)} ${ftime(pad(t.getUTCHours()) + ':' + pad(t.getUTCMinutes()))}`;
+}

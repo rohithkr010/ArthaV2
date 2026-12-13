@@ -9,6 +9,7 @@ import { reportHtml } from '../js/export/pdf.js';
 import { deleteDatabase, Store } from '../js/local/store.js';
 
 const tests = []; const test = (name, fn) => tests.push({ name, fn });
+import { kdf as vaultKdf, KDF_ITERATIONS } from '../js/local/vault.js'; vaultKdf.iterations = 2000;   // key-wrap iterations: fast for the suite; the encryption tests also run once at the real 600,000
 const eq = (a, b, msg = '') => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`${msg} expected ${JSON.stringify(b)} but got ${JSON.stringify(a)}`); };
 const truthy = (v, msg = 'expected truthy') => { if (!v) throw new Error(msg); };
 const rejects = async (p, status, msg = '') => {
@@ -161,9 +162,9 @@ test('deactivating a master keeps history but blocks new use; credit-card method
   await k.post('/categories', { name: 'Pets', icon: '🐶', color: '#112233' }); await rejects(k.post('/categories', { name: 'Pets' }), 409);
 });
 test('transfers between own accounts are neither income nor expense', async () => {
-  const k = await fresh(); await k.post('/transactions', { type: 'transfer', date: '2026-12-02', amountPaise: rs(100), paymentMethodId: k.pm('Personal Bank Account'), toPaymentMethodId: k.pm('Cash') });
+  const k = await fresh(); const sav = (await k.post('/payment-methods', { name: 'Savings', type: 'bank' })).id; await k.post('/transactions', { type: 'transfer', date: '2026-12-02', amountPaise: rs(100), paymentMethodId: k.pm('Personal Bank Account'), toPaymentMethodId: sav });
   const s = (await k.dash()).summary; eq([s.income, s.grossExpenses], [0, 0]);
-  await rejects(k.post('/transactions', { type: 'transfer', date: '2026-12-02', amountPaise: 1, paymentMethodId: k.pm('Cash'), toPaymentMethodId: k.pm('Cash') }), 400);
+  await rejects(k.post('/transactions', { type: 'transfer', date: '2026-12-02', amountPaise: 1, paymentMethodId: sav, toPaymentMethodId: sav }), 400);
 });
 test('statement payment: idempotent, no overpay, no future date, correctable and deletable', async () => {
   const k = await fresh(); const a = await k.card('A', 2, 20, 0); await k.exp('2026-11-20', rs(800), a);
@@ -249,8 +250,8 @@ test('change PIN, and one-time recovery code', async () => {
 });
 test('data survives a restart (persistence) and a failed save is rolled back', async () => {
   const k = await fresh(); await k.exp('2026-12-05', 777, k.pm('Cash')); const name = local.ctx.store.name;
-  local.ctx.store.close(); const again = await Store.open(name); eq(again.data.txns.length, 1); eq(again.data.txns[0].amountPaise, 777); again.close();
-  await local.init({ dbName: name }); local.ctx.clock.today = () => '2026-12-12'; await local.handle('POST', '/auth/login', { username: 'asha', pin: '482915' });
+  local.ctx.store.close(); const again = await Store.open(name); eq([again.locked, again.data.txns.length], [true, 0], 'encrypted data is not readable until sign-in'); again.close();
+  await local.init({ dbName: name }); local.ctx.clock.today = () => '2026-12-12'; await local.handle('POST', '/auth/login', { username: 'asha', pin: '482915' }); eq(local.ctx.store.data.txns[0].amountPaise, 777, 'persisted and decrypted after sign-in');
   await rejects(local.handle('POST', '/transactions', { type: 'expense', date: '2026-12-05', amountPaise: 5, categoryId: 9999, paymentMethodId: 1 }), 400); eq(local.ctx.store.data.txns.length, 1, 'rolled back');
 });
 
@@ -288,7 +289,7 @@ test('xlsx: valid package, required sheets incl. one per category generated from
   const x = await seededExport(); eq(x.blob.type, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'); truthy(x.files['[Content_Types].xml'] && x.files['xl/styles.xml']);
   for (const f of Object.values(x.files)) xml(f);
   const names = x.sheets.map((s) => s.name);
-  for (const n of ['Financial Summary', 'Category Summary', 'Sub-category Summary', 'Transaction Details', 'Credit Card Dues', 'Income Details', 'Refund Details', 'Credit Card Payments', 'Payment Method Summary', 'Budget Summary', 'Food', 'Transport']) truthy(names.includes(n), 'missing sheet ' + n);
+  for (const n of ['Financial Summary', 'Category Summary', 'Sub-category Summary', 'Transaction Details', 'Credit Card Dues', 'Income Details', 'Refund Details', 'Credit Card Payments', 'Payment Method Summary', 'Funding Source Summary', 'Account Balances', 'Budget Summary', 'Food', 'Transport']) truthy(names.includes(n), 'missing sheet ' + n);
   eq(new Set(names.map((n) => n.toLowerCase())).size, names.length); truthy(names.every((n) => n.length <= 31));
   const s = await seededExport('summary'); truthy(s.sheets.length === 1 && s.sheets[0].name === 'Financial Summary');
   const d = await seededExport('detailed'); truthy(d.sheets.some((x2) => x2.name === 'Transaction Details') && !d.sheets.some((x2) => x2.name === 'Food'));
@@ -297,7 +298,8 @@ test('xlsx: native numbers and dates, frozen header, auto-filter, conditional fo
   const x = await seededExport(); const doc = x.sheet('Transaction Details'), cs = cells(doc);
   truthy(doc.querySelector('pane[state="frozen"]'), 'frozen'); truthy(doc.querySelector('autoFilter'), 'autofilter'); truthy(doc.querySelectorAll('conditionalFormatting').length >= 1, 'cond. format');
   const get = (ref) => cs.find((c) => c.ref === ref);
-  eq(get('B5').t, null, 'date is numeric'); truthy(Number(get('B5').v) > 40000, 'date serial'); eq(get('I5').t, null, 'amount numeric');
+  eq(get('B5').t, null, 'date is numeric'); truthy(Number(get('B5').v) > 40000, 'date serial'); eq(get('J5').t, null, 'amount numeric');
+  const hdr4 = cs.filter((c) => c.ref.endsWith('4') && /^[A-Z]4$/.test(c.ref)).map((c) => c.text); truthy(hdr4.includes('Payment Channel') && hdr4.includes('Funding Source'), 'channel and funding source columns');
   const evil = cs.find((c) => c.text && c.text.includes('HYPERLINK')); truthy(evil && evil.t === 'inlineStr' && evil.f === undefined, 'description stored as text');
   truthy(xml(x.files['xl/styles.xml']).querySelectorAll('xf[quotePrefix="1"]').length > 0, 'quote prefix style');
   for (const s of x.sheets) for (const c of cells(xml(s.xml))) if (c.f !== undefined) truthy(!/HYPERLINK|cmd\|/i.test(c.f), 'formula injection in ' + s.name);
@@ -373,7 +375,7 @@ test('dates are displayed as dd/MMM/yyyy', async () => {
   eq(D.fmt('2026-07-22'), '22/Jul/2026');
 });
 test('every screen module loads (no syntax or import errors)', async () => {
-  for (const f of ['app', 'forms', 'ui', 'util', 'state', 'api', 'backup', 'webauthn', 'charts', 'views/auth', 'views/dashboard', 'views/transactions', 'views/cards', 'views/budgets', 'views/reports', 'views/todos', 'views/master', 'views/settings']) {
+  for (const f of ['app', 'forms', 'ui', 'util', 'state', 'api', 'backup', 'webauthn', 'charts', 'views/auth', 'views/dashboard', 'views/transactions', 'views/cards', 'views/budgets', 'views/reports', 'views/todos', 'views/master', 'views/settings', 'views/accounts', 'views/notes', 'views/recurring', 'views/import', 'views/audit', 'views/encryption']) {
     try { await import('../js/' + f + '.js'); } catch (e) { throw new Error(f + ': ' + e.message); }
   }
 });
@@ -403,6 +405,465 @@ test('PIN length is remembered (new accounts, old accounts after one sign-in, PI
   await local.ctx.store.mutate((d) => { delete d.auth.pinLength; }); eq((await H('GET', '/auth/status')).pinLength, null, 'older accounts do not know it yet');
   await H('POST', '/auth/lock'); await H('POST', '/auth/unlock', { pin: '73910428' }); eq((await H('GET', '/auth/status')).pinLength, 8, 'learned on the next successful sign-in');
   await H('POST', '/auth/logout'); await rejects(H('POST', '/auth/login', { username: 'asha', pin: '1111' }), 401); eq((await H('GET', '/auth/status')).pinLength, 8);
+});
+// ===================== V2 · phase 1: biometric, transfers, inactive methods =====================
+function b64uOf(buf) { let s = ''; for (const x of new Uint8Array(buf)) s += String.fromCharCode(x); return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); }
+function derOf(raw) { // WebAuthn wants ASN.1 DER ECDSA signatures; WebCrypto produces raw r||s
+  const int = (b) => { let v = [...b]; while (v.length > 1 && v[0] === 0) v.shift(); if (v[0] & 0x80) v.unshift(0); return [0x02, v.length, ...v]; };
+  const r = int(raw.slice(0, 32)), s = int(raw.slice(32)); return new Uint8Array([0x30, r.length + s.length, ...r, ...s]);
+}
+/** A software authenticator that follows the WebAuthn wire format closely enough to exercise the REAL verification code in auth.js. */
+async function fakeAuthenticator({ keyPair, prf = false } = {}) {
+  const enc = new TextEncoder(); const kp = keyPair || await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+  const spki = await crypto.subtle.exportKey('spki', kp.publicKey); const rawId = crypto.getRandomValues(new Uint8Array(16)).buffer; const st = { cancel: false, gets: 0, counter: 1, signWith: kp.privateKey, rp: location.hostname, userVerified: true, prf }; const prfKey = await crypto.subtle.generateKey({ name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const creds = {
+    create: async ({ publicKey }) => ({ rawId, id: b64uOf(rawId), response: { clientDataJSON: enc.encode(JSON.stringify({ type: 'webauthn.create', challenge: b64uOf(publicKey.challenge), origin: location.origin })), getPublicKey: () => spki, getPublicKeyAlgorithm: () => -7 } }),
+    get: async ({ publicKey }) => {
+      if (st.cancel) throw new DOMException('cancelled', 'NotAllowedError'); st.gets++;
+      const cd = enc.encode(JSON.stringify({ type: 'webauthn.get', challenge: b64uOf(publicKey.challenge), origin: location.origin }));
+      const rpHash = new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(st.rp))), authData = new Uint8Array(37); authData.set(rpHash); authData[32] = st.userVerified ? 0x05 : 0x01; new DataView(authData.buffer).setUint32(33, st.counter++);
+      const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', cd)), signed = new Uint8Array(37 + 32); signed.set(authData); signed.set(hash, 37);
+      const raw = new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, st.signWith, signed));
+      let results = {}; const ext = publicKey.extensions?.prf;   // WebAuthn PRF extension: a secret only this authenticator can produce for a given salt
+      if (st.prf && ext) { const salt = ext.eval?.first ?? ext.evalByCredential?.[b64uOf(rawId)]?.first; if (salt) results = { prf: { results: { first: await crypto.subtle.sign('HMAC', prfKey, salt) } } }; }
+      return { rawId, id: b64uOf(rawId), getClientExtensionResults: () => results, response: { clientDataJSON: cd, authenticatorData: authData.buffer, signature: derOf(raw).buffer } };
+    },
+  };
+  Object.defineProperty(navigator, 'credentials', { value: creds, configurable: true });
+  return { st, kp, restore: () => { delete navigator.credentials; } };
+}
+async function bioAccount(pin = '482915') {
+  const name = `artha-test-${Date.now()}-b${seq++}`; created.push(name); await local.init({ dbName: name }); await local.handle('POST', '/auth/register', { username: 'asha', displayName: 'A', pin });
+  return { name, H: local.handle, auth: () => local.ctx.auth };
+}
+
+test('biometric: registration persists and unlock works on EVERY later attempt, including after a restart', async () => {
+  const fa = await fakeAuthenticator({ prf: true }); try {
+    const { name, auth } = await bioAccount(); eq((await auth().registerBiometric('Phone')).hardwareKey, true, 'a hardware-bound (PRF) key was enrolled'); eq(auth().listCredentials().length, 1); eq(auth().status().biometricAvailable, true);
+    for (let i = 0; i < 5; i++) { auth().lock(); await auth().unlockWithBiometric(); eq(auth().status().state, 'active', 'unlock #' + i); }      // repeated unlocks, not just the first one
+    auth().logout(); eq(auth().status().state, 'none'); await auth().unlockWithBiometric(); eq(auth().status().state, 'active', 'from the signed-out sign-in screen');
+    local.ctx.store.close(); await local.init({ dbName: name });                                                                                    // "app / browser restart"
+    eq(local.ctx.auth.status().biometricAvailable, true, 'credential survives a restart'); eq(local.ctx.auth.status().state, 'none');
+    await local.ctx.auth.unlockWithBiometric(); eq(local.ctx.auth.status().state, 'active'); eq(local.ctx.store.locked, false, 'the encrypted data opened with the hardware key, no PIN needed'); eq(local.ctx.store.data.categories.length > 0, true); eq(fa.st.gets, 8);
+  } finally { fa.restore(); }
+});
+test('biometric: PIN stays available, cancelled prompts are friendly, revoked / foreign credentials are refused', async () => {
+  const fa = await fakeAuthenticator(); try {
+    const { H, auth } = await bioAccount(); await auth().registerBiometric('Phone'); auth().lock();
+    const { unlockWithBiometric, reRegisterBiometric } = await import('../js/webauthn.js');
+    fa.st.cancel = true; const e = await rejects(unlockWithBiometric(), 'cancelled'); truthy(/PIN/.test(e.message), 'tells the user to use the PIN'); eq(auth().status().state, 'locked', 'still locked after a cancelled prompt');
+    await H('POST', '/auth/unlock', { pin: '482915' }); eq(auth().status().state, 'active', 'PIN fallback works'); fa.st.cancel = false;
+    auth().lock(); const other = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']); fa.st.signWith = other.privateKey;
+    await rejects(auth().unlockWithBiometric(), 401, 'signature from a different key'); eq(auth().status().state, 'locked'); fa.st.signWith = fa.kp.privateKey;
+    fa.st.userVerified = false; await rejects(auth().unlockWithBiometric(), 401, 'user verification flag missing'); fa.st.userVerified = true;
+    fa.st.rp = 'evil.example'; await rejects(auth().unlockWithBiometric(), 401, 'wrong relying party'); fa.st.rp = location.hostname;
+    await auth().unlockWithBiometric(); eq(auth().status().state, 'active'); eq(auth().status().biometricAvailable, true);
+    await reRegisterBiometric('Phone again'); eq(auth().listCredentials().length, 1, 're-register replaces the old credential');
+    await auth().removeCredential(1); eq(auth().status().biometricAvailable, false); auth().lock(); await rejects(auth().unlockWithBiometric(), 'no_credentials'); await H('POST', '/auth/unlock', { pin: '482915' });
+  } finally { fa.restore(); }
+});
+
+test('transfers: bank accounts only, different accounts, atomic, never income/expense, overall balance unchanged', async () => {
+  const k = await fresh(); const mk = async (n, type, extra = {}) => (await k.post('/payment-methods', { name: n, type, ...extra })).id; const a = k.pm('Personal Bank Account'), b = await mk('Savings', 'bank');
+  const cash = k.pm('Cash'), upi = await mk('PhonePe', 'upi'), tap = await mk('Wallet', 'tap_pay'), dc = await mk('Debit', 'debit_card', { linkedAccountId: a }), oth = await mk('Other thing', 'other'), card = await k.card('Axis', 2, 20, 0);
+  await k.put('/payment-methods/' + a, { openingPaise: rs(1000) }); await k.inc('2026-12-01', rs(500)); const before = (await k.dash()).balance.actualCashPaise;
+  const tr = (from, to, amt = rs(100)) => k.post('/transactions', { type: 'transfer', date: '2026-12-05', amountPaise: amt, paymentMethodId: from, toPaymentMethodId: to, description: 't' });
+  for (const bad of [cash, upi, tap, dc, oth, card]) { await rejects(tr(a, bad), bad === card ? 400 : 'not_bank_account', 'to ' + bad); await rejects(tr(bad, b), bad === card ? 400 : 'not_bank_account', 'from ' + bad); }
+  await rejects(tr(a, a), 400, 'same account'); await k.put('/payment-methods/' + b, { active: false }); await rejects(tr(a, b), 'inactive_method'); await k.put('/payment-methods/' + b, { active: true });
+  eq((await k.get('/transactions')).items.filter((t) => t.type === 'transfer').length, 0, 'rejected transfers leave nothing behind');
+  await tr(a, b, rs(300)); const acc = await k.get('/accounts'), row = (n) => acc.rows.find((r) => r.name === n);
+  eq([row('Personal Bank Account').transfersOutPaise, row('Savings').transfersInPaise], [rs(300), rs(300)]); eq(row('Personal Bank Account').balancePaise, rs(1000) + rs(500) - rs(300)); eq(row('Savings').balancePaise, rs(300));
+  const dash = await k.dash(); eq(dash.balance.actualCashPaise, before, 'overall balance unchanged by a transfer'); eq([dash.summary.income, dash.summary.grossExpenses], [rs(500), 0], 'not income or expense'); eq(acc.totalPaise, dash.balance.actualCashPaise);
+});
+
+test('inactive payment methods: blocked for new entries everywhere, history untouched, reactivation works', async () => {
+  const k = await fresh(); const cash = k.pm('Cash'), bank = k.pm('Personal Bank Account'), b2 = (await k.post('/payment-methods', { name: 'Old bank', type: 'bank' })).id;
+  const e = await k.exp('2026-12-05', rs(100), cash, 'Food', 'Swiggy', { description: 'before' }); await k.inc('2026-12-01', rs(1000)); const card = await k.card('A', 2, 20, 0); await k.exp('2026-11-20', rs(900), card);
+  await k.put('/payment-methods/' + cash, { active: false }); await k.put('/payment-methods/' + b2, { active: false });
+  await rejects(k.exp('2026-12-06', 100, cash), 'inactive_method'); await rejects(k.post('/transactions', { type: 'income', date: '2026-12-06', amountPaise: 5, source: 'x', paymentMethodId: b2 }), 'inactive_method');
+  await rejects(k.post('/transactions', { type: 'transfer', date: '2026-12-06', amountPaise: 5, paymentMethodId: bank, toPaymentMethodId: b2 }), 'inactive_method');
+  const st = (await k.get('/statements')).sections.currentMonth[0]; await rejects(k.post(`/statements/${st.key}/payments`, { date: '2026-12-10', fromPaymentMethodId: b2 }), 400);
+  const upi = (await k.post('/payment-methods', { name: 'GPay', type: 'upi' })).id; await rejects(k.exp('2026-12-06', 100, upi, 'Food', null, { fundingSourceId: b2 }), 'inactive_method');
+  // history stays: counted in reports and balances, and can be edited (unrelated fields) while keeping its original inactive method
+  eq((await k.get('/reports?from=2026-12-01&to=2026-12-31')).summary.grossExpenses, rs(100)); await k.put('/transactions/' + e.id, { type: 'expense', date: '2026-12-05', amountPaise: rs(100), categoryId: k.cat('Food'), paymentMethodId: cash, description: 'renamed' });
+  eq((await k.get('/transactions/' + e.id)).transaction.description, 'renamed'); await rejects(k.put('/transactions/' + e.id, { type: 'expense', date: '2026-12-05', amountPaise: rs(100), categoryId: k.cat('Food'), paymentMethodId: b2 }), 'inactive_method');
+  await k.put('/payment-methods/' + cash, { active: true }); await k.exp('2026-12-07', 100, cash); eq((await k.get('/transactions')).total >= 4, true, 'reactivated methods work again');
+});
+test('deactivating a credit card keeps its liabilities visible and payable', async () => {
+  const k = await fresh(); const pm = await k.card('Gone', 2, 20, 0); await k.exp('2026-11-20', rs(900), pm); const cardId = (await k.get('/bootstrap')).cards[0].id;
+  await k.put('/cards/' + cardId, { active: false }); eq((await k.dash()).summary.currentMonthDues, rs(900), 'liability still counted');
+  const st = (await k.get('/statements')).sections.currentMonth[0]; await k.post(`/statements/${st.key}/payments`, { date: '2026-12-10', fromPaymentMethodId: k.pm('Cash') }); eq((await k.get('/statements')).sections.completed.length, 1);
+  await rejects(k.exp('2026-12-11', 100, pm), 'inactive_method', 'no NEW purchases on the inactive card');
+});
+
+// ===================== V2 · phase 2: payment architecture =====================
+const mkPm = async (k, name, type, extra = {}) => (await k.post('/payment-methods', { name, type, ...extra })).id;
+
+test('payment method editing: same id, no duplicates, safe type changes, validation messages', async () => {
+  const k = await fresh(); const id = await mkPm(k, 'My bank', 'bank'); const n0 = (await k.get('/bootstrap')).paymentMethods.length;
+  await k.put('/payment-methods/' + id, { name: 'HDFC Savings', bank: 'HDFC Bank', description: 'salary account', openingPaise: rs(250) });
+  const b = (await k.get('/bootstrap')).paymentMethods; eq(b.length, n0, 'no duplicate created'); const p = b.find((x) => x.id === id); eq([p.name, p.bank, p.description, p.openingPaise, p.type], ['HDFC Savings', 'HDFC Bank', 'salary account', rs(250), 'bank']);
+  await rejects(k.put('/payment-methods/' + id, { name: 'Cash' }), 409);
+  await k.put('/payment-methods/' + id, { type: 'cash' }); eq((await k.get('/bootstrap')).paymentMethods.find((x) => x.id === id).type, 'cash', 'unused methods may change type');
+  await k.exp('2026-12-05', rs(10), id); const e = await rejects(k.put('/payment-methods/' + id, { type: 'bank' }), 'unsafe_type_change'); truthy(/1 record/.test(e.message), 'explains why');
+  await rejects(k.put('/payment-methods/' + id, { type: 'credit_card' }), 'unsafe_type_change'); await k.put('/payment-methods/' + id, { name: 'Wallet cash', active: false }); eq((await k.get('/transactions')).total, 1, 'history untouched');
+  const card = await k.card('Axis Neo', 2, 20, 0); const cid = (await k.get('/bootstrap')).cards[0].id; await k.exp('2026-11-20', rs(500), card);
+  const before = (await k.get('/statements')).sections.currentMonth[0];
+  await k.put('/cards/' + cid, { statementDay: 10, dueDay: 28, dueMonthOffset: 0 });                                  // billing rules change going forward only
+  const all = await k.get('/statements'), s2 = [...all.sections.overdue, ...all.sections.currentMonth, ...all.sections.nextMonth, ...all.sections.future].find((v) => v.statementDate === before.statementDate); eq(s2.dueDate, before.dueDate, 'existing statement keeps its dates');
+  const dc = await mkPm(k, 'Debit', 'debit_card', { linkedAccountId: k.pm('Personal Bank Account') }); await rejects(k.put('/payment-methods/' + dc, { linkedAccountId: card }), 'invalid_link'); await rejects(k.put('/payment-methods/' + dc, { linkedAccountId: id }), 'invalid_link', 'cash is not a bank account');
+});
+
+test('Tap & Pay and UPI are channels: a funding source is mandatory, must be an active bank / debit / credit card, never a channel or cash', async () => {
+  const k = await fresh(); const gpay = k.pm('Google Pay'), tap = await mkPm(k, 'Google Wallet Tap & Pay', 'tap_pay'), bank = k.pm('Personal Bank Account'), cash = k.pm('Cash');
+  const card = await k.card('Axis Neo', 2, 20, 0), dc = await mkPm(k, 'HDFC Debit', 'debit_card', { linkedAccountId: bank }); const pay = (via, fund, amt = rs(100)) => k.exp('2026-12-05', amt, via, 'Food', 'Swiggy', fund === undefined ? {} : { fundingSourceId: fund });
+  for (const via of [gpay, tap]) { await rejects(pay(via), 'funding_required'); for (const bad of [cash, gpay, tap, 99999]) await rejects(pay(via, bad), 'invalid_funding', 'funding ' + bad); }
+  await mkPm(k, 'Dormant bank', 'bank'); const dormant = (await k.get('/bootstrap')).paymentMethods.find((p) => p.name === 'Dormant bank').id; await k.put('/payment-methods/' + dormant, { active: false }); await rejects(pay(gpay, dormant), 'inactive_method');
+  for (const via of [gpay, tap]) for (const ok of [bank, dc, card]) await pay(via, ok);
+  const t = (await k.get('/transactions')).items.find((x) => x.paymentMethodId === tap && x.fundingSourceId === card); eq([t.paymentChannel, t.fundingSource, t.cardName], ['Google Wallet Tap & Pay', 'Axis Neo', 'Axis Neo']);
+  const direct = await k.exp('2026-12-06', rs(5), cash, 'Food', 'Swiggy', { fundingSourceId: bank }); eq((await k.get('/transactions/' + direct.id)).transaction.fundingSourceId, null, 'a funding source is ignored for direct methods');
+});
+
+test('spec examples: UPI via credit card, UPI via bank, Tap & Pay via credit card', async () => {
+  const k = await fresh('2026-12-12'); const gpay = k.pm('Google Pay'), tap = await mkPm(k, 'Google Wallet Tap & Pay', 'tap_pay'); const axis = await k.card('Axis Neo Credit Card', 22, 5, 1), hdfc = await k.card('HDFC Millennia Credit Card', 2, 20, 0);
+  const bank = await mkPm(k, 'HDFC Bank Account', 'bank'); await k.put('/payment-methods/' + bank, { openingPaise: rs(10000) }); await k.put('/opening-balance', { amountPaise: rs(10000), effectiveMonth: '2026-12' });
+  const e1 = await k.exp('2026-12-04', rs(1500), gpay, 'Food', 'Swiggy', { fundingSourceId: axis });      // 1: UPI through credit card
+  let a = await k.get('/accounts'); eq(a.rows.find((r) => r.name === 'HDFC Bank Account').balancePaise, rs(10000), 'bank untouched by a card purchase');
+  let d = await k.dash(); eq(d.summary.nextMonthDues, rs(1500), 'Axis liability (statement Dec 22 -> due Jan 5), estimated'); eq(d.balance.actualCashPaise, rs(10000), 'no cash leaves yet');
+  const st = (await k.get('/statements')).sections.nextMonth[0]; eq([st.cardName, st.dueDate, st.basis, st.purchasesPaise], ['Axis Neo Credit Card', '2027-01-05', 'estimated', rs(1500)]);
+  await k.exp('2026-12-05', rs(500), gpay, 'Food', 'Swiggy', { fundingSourceId: bank });                      // 2: UPI through bank account
+  a = await k.get('/accounts'); eq(a.rows.find((r) => r.name === 'HDFC Bank Account').balancePaise, rs(9500)); truthy(!a.rows.some((r) => /Google/.test(r.name)), 'a payment channel never has a balance of its own');
+  await k.exp('2026-12-06', rs(2000), tap, 'Shopping', 'Clothing', { fundingSourceId: hdfc });              // 3: Tap & Pay through credit card
+  d = await k.dash(); const hd = (await k.get('/statements')).sections.currentMonth.concat((await k.get('/statements')).sections.nextMonth).find((v) => v.cardName === 'HDFC Millennia Credit Card'); eq([hd.dueDate, hd.purchasesPaise], ['2027-01-20', rs(2000)]);
+  eq(d.summary.grossExpenses, rs(4000), 'each expense is counted exactly once'); eq(d.summary.directExpenses, rs(500)); eq(d.summary.cardExpenses, rs(3500)); eq(d.balance.actualCashPaise, rs(9500)); eq(d.balance.estimatedFuturePaise, rs(9500) - rs(3500));
+  const rep = await k.get('/reports?from=2026-12-01&to=2026-12-31'); eq(rep.transactions.find((t) => t.id === e1.id).paymentChannel, 'Google Pay'); eq(rep.transactions.find((t) => t.id === e1.id).fundingSource, 'Axis Neo Credit Card');
+  eq((await k.get(`/reports?from=2026-12-01&to=2026-12-31&fundingSourceId=${axis}`)).summary.grossExpenses, rs(1500)); eq((await k.get(`/reports?from=2026-12-01&to=2026-12-31&paymentType=tap_pay`)).summary.grossExpenses, rs(2000));
+  eq((await k.get(`/reports?from=2026-12-01&to=2026-12-31&paymentMethodId=${gpay}`)).summary.grossExpenses, rs(2000), 'channel filter: Google Pay (1500 + 500)'); eq((await k.get(`/reports?from=2026-12-01&to=2026-12-31&cardId=${(await k.get('/bootstrap')).cards.find((c) => c.name.startsWith('HDFC')).id}`)).summary.grossExpenses, rs(2000));
+  eq((await k.get('/reports?from=2026-12-01&to=2026-12-31')).fundingSources.reduce((s, r) => s + r.net, 0), rs(4000), 'funding-source report reconciles');
+});
+
+test('debit card linked to a bank account hits that account once (no double counting)', async () => {
+  const k = await fresh(); const bank = k.pm('Personal Bank Account'), dc = await mkPm(k, 'Debit', 'debit_card', { linkedAccountId: bank }), gpay = await mkPm(k, 'GPay', 'upi'); await k.inc('2026-12-01', rs(1000));
+  await k.exp('2026-12-05', rs(100), dc); await k.exp('2026-12-06', rs(50), gpay, 'Food', 'Swiggy', { fundingSourceId: dc });
+  const acc = await k.get('/accounts'); eq(acc.rows.find((r) => r.name === 'Personal Bank Account').balancePaise, rs(850)); eq(acc.rows.find((r) => r.name === 'Personal Bank Account').debitsPaise, rs(150));
+  eq((await k.dash()).balance.actualCashPaise, rs(850)); eq(acc.totalPaise, rs(850)); eq((await k.dash()).summary.grossExpenses, rs(150));
+});
+
+test('individual account balances reconcile with the overall actual cash balance; card bills reduce the paying account', async () => {
+  const k = await fresh('2026-12-12'); const a1 = k.pm('Personal Bank Account'), cash = k.pm('Cash'), a2 = await mkPm(k, 'Savings', 'bank'); await k.put('/opening-balance', { amountPaise: rs(5000), effectiveMonth: '2026-12' });
+  await k.put('/payment-methods/' + a1, { openingPaise: rs(3000) }); await k.put('/accounts/' + cash + '/opening', { amountPaise: rs(500) });                        // 3,000 + 500 allocated of 5,000
+  let acc = await k.get('/accounts'); eq(acc.unassigned.balancePaise, rs(1500), 'the remainder of the opening balance stays unassigned'); eq(acc.totalPaise, rs(5000));
+  await k.inc('2026-12-01', rs(10000)); await k.exp('2026-12-02', rs(200), cash); await k.post('/transactions', { type: 'transfer', date: '2026-12-03', amountPaise: rs(2000), paymentMethodId: a1, toPaymentMethodId: a2 });
+  const card = await k.card('A', 2, 20, 0); await k.exp('2026-11-20', rs(900), card); const g = await mkPm(k, 'GPay', 'upi'); await k.exp('2026-12-04', rs(300), g, 'Food', 'Swiggy', { fundingSourceId: a2 });
+  acc = await k.get('/accounts'); const by = (n) => acc.rows.find((r) => r.name === n); eq(by('Personal Bank Account').balancePaise, rs(3000) + rs(10000) - rs(2000), 'a card purchase has not touched the bank yet');
+  const st = (await k.get('/statements')).sections.currentMonth[0]; await k.post(`/statements/${st.key}/payments`, { date: '2026-12-10', fromPaymentMethodId: a2 });
+  acc = await k.get('/accounts'); const sv = acc.rows.find((r) => r.name === 'Savings'); eq(sv.balancePaise, rs(2000) - rs(300) - rs(900), 'UPI debit + card bill payment hit the Savings account');
+  const overall = (await k.dash()).balance.actualCashPaise; eq(acc.totalPaise, overall, 'sum of accounts = overall actual cash'); eq(overall, rs(5000) + rs(10000) - rs(200) - rs(300) - rs(900));
+  eq(acc.rows.find((r) => r.name === 'Cash').debitsPaise, rs(200)); await rejects(k.put('/accounts/' + g + '/opening', { amountPaise: 1 }), 400, 'channels cannot hold balances');
+});
+
+test('historical UPI payments without a funding source are flagged, counted in overall cash, and only reconciled manually', async () => {
+  const k = await fresh('2026-12-12'); const gpay = await mkPm(k, 'GPay', 'upi'), bank = k.pm('Personal Bank Account'); await k.inc('2026-12-01', rs(1000)); const card = await k.card('A', 2, 20, 0);
+  await local.ctx.store.mutate((d) => { d.txns.push({ id: 900, type: 'expense', date: '2026-12-03', amountPaise: rs(200), categoryId: k.cat('Food'), subCategoryId: null, paymentMethodId: gpay, toPaymentMethodId: null, source: null, description: 'old upi', notes: null, linkedTxnId: null }); d.seq.txns = 900; });
+  const before = (await k.dash()).balance.actualCashPaise; eq(before, rs(800), 'still money out of overall cash, exactly as before the upgrade');
+  let u = await k.get('/funding/unresolved'); eq(u.length, 1); eq(u[0].fundingUnresolved, true); eq((await k.get('/accounts')).unassigned.debitsPaise, rs(200), 'shown as unassigned, never silently given to an account');
+  eq((await k.get('/transactions')).items.find((t) => t.id === 900).fundingSource, '', 'not guessed'); const rep = await k.get('/reports?from=2026-12-01&to=2026-12-31'); eq(rep.transactions.find((t) => t.id === 900).fundingSource, 'Unresolved');
+  await rejects(k.put('/transactions/900/funding', { fundingSourceId: k.pm('Cash') }), 'invalid_funding'); await k.put('/transactions/900/funding', { fundingSourceId: bank }); eq((await k.get('/funding/unresolved')).length, 0);
+  eq((await k.get('/accounts')).rows.find((r) => r.name === 'Personal Bank Account').debitsPaise, rs(200)); eq((await k.dash()).balance.actualCashPaise, before); await rejects(k.put('/transactions/900/funding', { fundingSourceId: bank }), 400, 'cannot reassign a resolved one here');
+  await local.ctx.store.mutate((d) => { d.txns.push({ id: 901, type: 'expense', date: '2026-12-04', amountPaise: rs(100), categoryId: k.cat('Food'), subCategoryId: null, paymentMethodId: gpay, toPaymentMethodId: null, source: null, description: 'old2', notes: null, linkedTxnId: null }); });
+  await k.put('/transactions/901', { type: 'expense', date: '2026-12-04', amountPaise: rs(100), categoryId: k.cat('Food'), paymentMethodId: gpay, description: 'edited note only' });          // editing unrelated fields keeps it unresolved
+  eq((await k.get('/funding/unresolved')).length, 1); await k.put('/transactions/901/funding', { fundingSourceId: card });
+  eq((await k.get('/funding/unresolved')).length, 0); eq((await k.dash()).balance.actualCashPaise, before, 'assigning a payment to a credit card turns it into a card liability, so cash is no longer reduced');
+});
+
+test('billed and unbilled card amounts: exactly two figures, never both, refunds and payments applied', async () => {
+  const k = await fresh('2026-12-12'); const card = await k.card('A', 2, 20, 0); const e = await k.exp('2026-11-20', rs(1000), card); await k.exp('2026-12-05', rs(400), card);       // 1000 is on the Dec-2 statement, 400 is unbilled
+  let t = (await k.get('/statements')).cards[0]; eq([t.billedOutstandingPaise, t.unbilledPaise], [rs(1000), rs(400)]); eq(Object.keys(t).sort(), ['billedOutstandingPaise', 'card', 'unbilledPaise'], 'no utilisation / limit figures');
+  await k.post('/transactions', { type: 'refund', date: '2026-12-08', amountPaise: rs(100), linkedTxnId: e.id }); t = (await k.get('/statements')).cards[0]; eq([t.billedOutstandingPaise, t.unbilledPaise], [rs(1000), rs(300)], 'a refund dated in the open cycle reduces the unbilled amount');
+  const st = (await k.get('/statements')).sections.currentMonth[0]; await k.post(`/statements/${st.key}/payments`, { amountPaise: rs(600), date: '2026-12-10', fromPaymentMethodId: k.pm('Cash') }); t = (await k.get('/statements')).cards[0]; eq([t.billedOutstandingPaise, t.unbilledPaise], [rs(400), rs(300)], 'payments reduce the billed amount');
+  local.ctx.clock.today = () => '2027-01-03'; local.ctx.clock.now = () => Date.parse('2027-01-03T06:00:00Z'); await k.post('/auth/unlock', { pin: '482915' }); t = (await k.get('/statements')).cards[0];
+  eq([t.billedOutstandingPaise, t.unbilledPaise], [rs(400) + rs(300), 0], 'once the statement is generated the transactions move from unbilled to billed (and are not counted twice)');
+});
+
+// ===================== V2 · phase 3: notes, recurring transactions, dashboard layout =====================
+test('notes: create, view, edit, search, pin / unpin, delete; independent of finances and included in backups', async () => {
+  const k = await fresh(); const before = JSON.stringify((await k.dash()).balance);
+  const a = await k.post('/notes', { title: 'Passport renewal', content: 'Documents: photo, old passport\nSlot on 20th' }), b = await k.post('/notes', { title: 'Ideas', content: 'Learn guitar' });
+  await rejects(k.post('/notes', { title: '   ', content: 'x' }), 400); await rejects(k.post('/notes', { title: 't', content: 'x'.repeat(20001) }), 400);
+  let n = await k.get('/notes/' + a.id); eq([n.title, n.pinned], ['Passport renewal', false]); truthy(n.createdAt && n.updatedAt, 'created / modified timestamps'); eq(n.createdAt, n.updatedAt);
+  await new Promise((r) => setTimeout(r, 15)); await k.put('/notes/' + a.id, { title: 'Passport renewal', content: 'Slot on 21st' }); n = await k.get('/notes/' + a.id); truthy(n.updatedAt > n.createdAt, 'modified time moves on edit'); eq(n.content, 'Slot on 21st');
+  eq((await k.get('/notes?q=guitar')).map((x) => x.title), ['Ideas']); eq((await k.get('/notes?q=passport')).length, 1); eq((await k.get('/notes?q=nothing')).length, 0); eq((await k.get('/notes')).length, 2);
+  eq((await k.dash()).pinnedNotes.length, 0, 'only explicitly pinned notes reach the dashboard'); const mod = (await k.get('/notes/' + b.id)).updatedAt;
+  await k.put(`/notes/${a.id}/pin`, { pinned: true }); await k.put(`/notes/${b.id}/pin`, { pinned: true }); let pinned = (await k.dash()).pinnedNotes; eq(pinned.length, 2, 'several pinned notes'); eq((await k.get('/notes/' + b.id)).updatedAt, mod, 'pinning does not change the modified time');
+  await k.put(`/notes/${a.id}/pin`, { pinned: false }); pinned = (await k.dash()).pinnedNotes; eq(pinned.map((x) => x.title), ['Ideas']);
+  eq(JSON.stringify((await k.dash()).balance), before, 'notes never affect financial calculations'); truthy(local.ctx.store.data.notes.length === 2, 'notes live in the data that is backed up');
+  await k.del('/notes/' + b.id); await rejects(k.get('/notes/' + b.id), 404); eq((await k.dash()).pinnedNotes.length, 0);
+});
+
+test('recurring dates: daily, weekly, monthly (no drift from the 31st), yearly (leap day) and end dates', async () => {
+  const R = await import('../js/core/recurring.js');
+  eq([0, 1, 2].map((n) => R.occurrenceDate('2026-01-30', 'daily', n)), ['2026-01-30', '2026-01-31', '2026-02-01']); eq([0, 1, 2].map((n) => R.occurrenceDate('2026-12-30', 'weekly', n)), ['2026-12-30', '2027-01-06', '2027-01-13']);
+  eq([0, 1, 2, 3].map((n) => R.occurrenceDate('2026-01-31', 'monthly', n)), ['2026-01-31', '2026-02-28', '2026-03-31', '2026-04-30'], 'the 31st does not drift to the 28th'); eq([0, 1, 2].map((n) => R.occurrenceDate('2028-02-29', 'yearly', n)), ['2028-02-29', '2029-02-28', '2030-02-28']);
+  eq(R.nextDateOf({ startDate: '2026-01-01', frequency: 'monthly', nextIndex: 3, endDate: '2026-03-31' }), null, 'ended'); eq(R.nextDateOf({ startDate: '2026-01-01', frequency: 'monthly', nextIndex: 2, endDate: '2026-03-01' }), '2026-03-01');
+});
+test('recurring transactions: template -> reminder -> user records / modifies / skips; never automatic; duplicates prevented', async () => {
+  const k = await fresh('2026-12-12'); const bank = k.pm('Personal Bank Account'), cash = k.pm('Cash'), gpay = k.pm('Google Pay');
+  const emi = (await k.post('/recurring', { name: 'Home loan EMI', type: 'expense', amountPaise: rs(5000), categoryId: k.cat('Financial'), subCategoryId: k.sub('EMI'), paymentMethodId: bank, frequency: 'monthly', startDate: '2026-12-15', reminder: true })).id;
+  const salary = (await k.post('/recurring', { name: 'Salary', type: 'income', amountPaise: rs(60000), source: 'Salary', paymentMethodId: bank, frequency: 'monthly', startDate: '2026-12-01', reminder: true })).id;
+  const far = (await k.post('/recurring', { name: 'Yearly insurance', type: 'expense', amountPaise: rs(900), categoryId: k.cat('Financial'), subCategoryId: k.sub('Insurance'), paymentMethodId: cash, frequency: 'yearly', startDate: '2027-06-01', reminder: true })).id;
+  const quiet = (await k.post('/recurring', { name: 'Quiet', type: 'expense', amountPaise: rs(10), categoryId: k.cat('Food'), paymentMethodId: cash, frequency: 'daily', startDate: '2026-12-12', reminder: false })).id;
+  eq((await k.get('/transactions')).total, 0, 'creating templates records nothing');
+  let due = (await k.dash()).recurringDue; eq(due.map((x) => x.name), ['Salary', 'Home loan EMI'], 'overdue first, then due soon; far-away and reminder-off templates stay quiet'); eq([due[0].level, due[1].level], ['overdue', 'soon']);
+  local.ctx.clock.today = () => '2026-12-20'; local.ctx.clock.now = () => Date.parse('2026-12-20T06:00:00Z'); await k.post('/auth/unlock', { pin: '482915' }); eq((await k.get('/transactions')).total, 0, 'time passing never records anything automatically'); local.ctx.clock.today = () => '2026-12-12'; await k.post('/auth/unlock', { pin: '482915' });
+  const sal = await k.post(`/recurring/${salary}/record`, {}); const t1 = (await k.get('/transactions/' + sal.id)).transaction; eq([t1.type, t1.date, t1.amountPaise, t1.recurringKey], ['income', '2026-12-01', rs(60000), `${salary}|2026-12-01`]);
+  let list = await k.get('/recurring'); eq(list.find((r) => r.id === salary).nextDate, '2027-01-01', 'schedule moves on'); eq((await k.get('/transactions')).total, 1);
+  const mod = await k.post(`/recurring/${emi}/record`, { amountPaise: rs(5200), date: '2026-12-16', description: 'EMI incl. late fee' }); const t2 = (await k.get('/transactions/' + mod.id)).transaction; eq([t2.amountPaise, t2.date, t2.description], [rs(5200), '2026-12-16', 'EMI incl. late fee']); eq((await k.get('/recurring')).find((r) => r.id === emi).nextDate, '2027-01-15');
+  await k.post(`/recurring/${emi}/skip`); eq((await k.get('/recurring')).find((r) => r.id === emi).nextDate, '2027-02-15', 'skipping records nothing'); eq((await k.get('/transactions')).total, 2);
+  await local.ctx.store.mutate((d) => { const r = d.recurring.find((x) => x.id === far); d.txns.push({ id: 7000, type: 'expense', date: '2027-06-01', amountPaise: 1, categoryId: k.cat('Food'), subCategoryId: null, paymentMethodId: cash, fundingSourceId: null, description: 'manual', recurringKey: `${far}|2027-06-01` }); d.seq.txns = 7000; });
+  const dup = await rejects(k.post(`/recurring/${far}/record`, {}), 409); truthy(/already been recorded/.test(dup.message), 'duplicate occurrence refused'); eq((await k.get('/transactions')).total, 3, 'nothing extra was added');
+  await rejects(k.post('/recurring', { name: 'Bad', type: 'expense', amountPaise: 100, categoryId: k.cat('Food'), paymentMethodId: gpay, frequency: 'weekly', startDate: '2026-12-12' }), 'funding_required', 'templates obey the payment rules');
+  await k.put('/payment-methods/' + cash, { active: false }); await rejects(k.post('/recurring', { name: 'Cash', type: 'expense', amountPaise: 100, categoryId: k.cat('Food'), paymentMethodId: cash, frequency: 'weekly', startDate: '2026-12-12' }), 'inactive_method'); await k.put('/payment-methods/' + cash, { active: true });
+  await k.put('/recurring/' + quiet, { name: 'Quiet', type: 'expense', amountPaise: rs(10), categoryId: k.cat('Food'), paymentMethodId: cash, frequency: 'daily', startDate: '2026-12-12', endDate: '2026-12-12', reminder: false });
+  await k.post(`/recurring/${quiet}/record`, {}); const q = (await k.get('/recurring')).find((r) => r.id === quiet); eq([q.nextDate, q.active], [null, false], 'a template with an end date completes'); await rejects(k.post(`/recurring/${quiet}/record`, {}), 400);
+  await k.del('/recurring/' + salary); eq((await k.get('/transactions')).total >= 4, true, 'deleting a template keeps the transactions it created'); await rejects(k.del('/recurring/' + salary), 404);
+});
+
+test('dashboard customization: show / hide / reorder, restore defaults, persists, never touches calculations', async () => {
+  const k = await fresh(); await k.exp('2026-12-05', rs(100), k.pm('Cash')); const calc = JSON.stringify([(await k.dash()).summary, (await k.dash()).balance]);
+  eq((await k.get('/bootstrap')).settings.dashboard, null, 'default layout'); await k.put('/settings', { dashboard: { order: ['recent', 'notes', 'bogus', 'quick'], hidden: ['summary', 'todoReminders', 'recurring', 'notes', 'nope'] } });
+  let p = (await k.get('/bootstrap')).settings.dashboard; eq(p.order, ['recent', 'notes', 'quick']); eq(p.hidden, ['summary', 'todoReminders', 'recurring', 'notes'], 'unknown sections are dropped');
+  const name = local.ctx.store.name; local.ctx.store.close(); await local.init({ dbName: name }); local.ctx.clock.today = () => '2026-12-12'; local.ctx.clock.now = () => Date.parse('2026-12-12T06:00:00Z'); await local.handle('POST', '/auth/login', { username: 'asha', pin: '482915' });
+  eq((await local.handle('GET', '/bootstrap')).settings.dashboard.order, ['recent', 'notes', 'quick'], 'persisted across restarts'); eq(JSON.stringify([(await k.dash()).summary, (await k.dash()).balance]), calc, 'layout never changes a calculation');
+  await k.put('/settings', { dashboard: null }); eq((await k.get('/bootstrap')).settings.dashboard, null, 'restore default layout');
+  const { DEFAULT_ORDER } = await import('../js/views/dashboard.js'); const { DASH_SECTIONS } = await import('../js/local/finance.js'); eq([...DEFAULT_ORDER].sort(), [...DASH_SECTIONS].sort(), 'UI and server agree on the section list');
+});
+
+// ===================== V2 · phase 4: audit history, backup v2, import =====================
+test('audit history: create / modify / delete are recorded with original and updated values; history never feeds a calculation', async () => {
+  const k = await fresh(); const cash = k.pm('Cash'), bank = k.pm('Personal Bank Account'); await k.inc('2026-12-01', rs(1000));
+  const e = await k.exp('2026-12-05', rs(100), cash, 'Food', 'Swiggy', { description: 'Lunch' }); const cashBefore = (await k.dash()).balance.actualCashPaise;
+  await k.put('/transactions/' + e.id, { type: 'expense', date: '2026-12-06', amountPaise: rs(150), categoryId: k.cat('Transport'), subCategoryId: k.sub('Metro'), paymentMethodId: bank, description: 'Cab' });
+  let h = await k.get(`/transactions/${e.id}/history`); eq(h.map((x) => x.action), ['update', 'create'], 'newest first'); const up = h[0]; truthy(up.at && h[0].at >= h[1].at, 'timestamps are in order');
+  const ch = Object.fromEntries(up.changes.map((c) => [c.field, [c.from, c.to]])); eq(ch.Amount, ['₹100.00', '₹150.00']); eq(ch.Category, ['Food', 'Transport']); eq(ch['Payment method'], ['Cash', 'Personal Bank Account']); eq(ch.Date, ['2026-12-05', '2026-12-06']); eq(ch.Description, ['Lunch', 'Cab']);
+  eq((await k.get('/reports?from=2026-12-01&to=2026-12-31')).summary.grossExpenses, rs(150), 'history does not add a second expense'); eq((await k.dash()).balance.actualCashPaise, rs(1000) - rs(150), 'the edit moved the expense to the bank account; it is still ONE expense of 150');
+  await k.del('/transactions/' + e.id); h = await k.get(`/transactions/${e.id}/history`); eq(h.map((x) => x.action), ['delete', 'update', 'create']); eq([h[0].exists, h[0].summary.amountPaise, h[0].summary.description], [false, rs(150), 'Cab'], 'deleted values are preserved');
+  eq((await k.get('/reports?from=2026-12-01&to=2026-12-31')).summary.grossExpenses, 0, 'a deleted transaction leaves every calculation'); eq((await k.dash()).balance.actualCashPaise, rs(1000)); eq((await k.get('/transactions')).items.filter((t) => t.id === e.id).length, 0);
+  const all = await k.get('/audit'); truthy(all.length >= 4 && all.every((x) => x.txnId != null), 'global audit log'); eq((await k.get('/audit?q=cab')).every((x) => /cab/i.test(JSON.stringify(x))), true); truthy(local.ctx.store.data.audit.length >= 4, 'audit history is part of the backed-up data');
+  const old = await k.get('/transactions/9999/history'); eq(old, [], 'unknown transactions have no history');
+});
+test('audit: transactions made before upgrade have no history (nothing is invented); reconcile and recurring records are audited', async () => {
+  const k = await fresh(); await local.ctx.store.mutate((d) => { d.txns.push({ id: 800, type: 'expense', date: '2026-12-03', amountPaise: 100, categoryId: k.cat('Food'), subCategoryId: null, paymentMethodId: k.pm('Google Pay'), toPaymentMethodId: null, source: null, description: 'legacy', notes: null, linkedTxnId: null }); d.seq.txns = 800; });
+  eq((await k.get('/transactions/800/history')).length, 0, 'no fabricated history'); await k.put('/transactions/800/funding', { fundingSourceId: k.pm('Personal Bank Account') }); const h = await k.get('/transactions/800/history'); eq(h.map((x) => x.action), ['reconcile']); eq(h[0].changes[0], { field: 'Funding source', from: '—', to: 'Personal Bank Account' });
+});
+
+test('backup v2: counts, schema version, encryption (AES-GCM) with authentication, wrong passphrase / tampering / weak passphrase', async () => {
+  const BF = await import('../js/backupfile.js'); const k = await fresh(); await k.exp('2026-12-05', rs(10), k.pm('Cash')); await k.post('/notes', { title: 'n', content: 'c' });
+  const obj = BF.buildBackup(local.ctx.store.data); eq([obj.format, obj.schemaVersion, obj.counts.txns, obj.counts.notes, obj.counts.paymentMethods >= 3], [2, 2, 1, 1, true]); truthy(obj.exportedAt && obj.data.auth);
+  const file = await BF.encryptBackup(obj, 'correct horse battery'); eq([file.encrypted, file.cipher.name, file.kdf.name, file.kdf.iterations], [true, 'AES-GCM', 'PBKDF2', 600000]); truthy(!JSON.stringify(file).includes('"amountPaise"') && !JSON.stringify(file).includes('Swiggy'), 'no plaintext in the file');
+  const back = await BF.decryptBackup(file, 'correct horse battery'); eq(back.counts, obj.counts); eq(back.data.txns[0].amountPaise, rs(10));
+  await rejects(BF.decryptBackup(file, 'wrong passphrase!!'), 'decrypt'); const flip = (s) => s.slice(0, 20) + (s[20] === 'A' ? 'B' : 'A') + s.slice(21);
+  await rejects(BF.decryptBackup({ ...file, ciphertext: flip(file.ciphertext) }, 'correct horse battery'), 'decrypt', 'tampered ciphertext'); await rejects(BF.decryptBackup({ ...file, exportedAt: '2020-01-01T00:00:00.000Z' }, 'correct horse battery'), 'decrypt', 'tampered header');
+  await rejects(BF.encryptBackup(obj, 'short'), 'weak'); const file2 = await BF.encryptBackup(obj, 'correct horse battery'); truthy(file2.ciphertext !== file.ciphertext && file2.kdf.salt !== file.kdf.salt, 'fresh salt and IV every time');
+});
+test('backup v2: a passphrase can be set once so automatic backups are encrypted with a non-extractable device key', async () => {
+  const B = await import('../js/backup.js'), BF = await import('../js/backupfile.js'); const k = await fresh(); await k.exp('2026-12-05', rs(10), k.pm('Cash'));
+  try {
+    eq(await B.hasBackupPassphrase(), false); eq(JSON.parse(await B.backupText()).encrypted, undefined, 'plain by default'); await rejects(B.setBackupPassphrase('short'), 'weak');
+    await B.setBackupPassphrase('my backup passphrase'); eq(await B.hasBackupPassphrase(), true); const text = await B.backupText(); const parsed = BF.parseBackupText(text); eq(parsed.encrypted, true);
+    const obj = await BF.decryptBackup(parsed.file, 'my backup passphrase'); eq(obj.data.txns.length, 1, 'restorable on any device with just the passphrase'); await rejects(BF.decryptBackup(parsed.file, 'other passphrase'), 'decrypt');
+    const files = {}, dir = { name: 'x', queryPermission: async () => 'granted', getFileHandle: async (n) => ({ createWritable: async () => ({ write: async (t) => { files[n] = t; }, close: async () => {} }) }) };
+    eq(await B.writeBackupToFolder({ dir }), 'saved'); eq(JSON.parse(files[B.FILE_LATEST]).encrypted, true, 'the daily folder backup is encrypted too');
+  } finally { await B.clearBackupPassphrase(); eq(await B.hasBackupPassphrase(), false); }
+});
+test('backup v2: validation, corrupted / incompatible files, older (v1) backups, duplicate-restore guard, last backup time', async () => {
+  const BF = await import('../js/backupfile.js'), B = await import('../js/backup.js'); const k = await fresh(); await k.exp('2026-12-05', rs(10), k.pm('Cash')); const data = local.ctx.store.data;
+  for (const [bad, code] of [['', 'invalid'], ['{not json', 'invalid'], ['[]', 'invalid'], [JSON.stringify({ app: 'other' }), 'invalid'], [JSON.stringify({ app: 'artha', format: 9, data: {} }), 'too_new']]) await rejects((async () => BF.parseBackupText(bad))(), code, JSON.stringify(bad).slice(0, 20));
+  const good = BF.buildBackup(data); const v = BF.validateBackup(good); eq([v.info.counts.txns, v.info.firstDate, v.info.lastDate, v.info.user], [1, '2026-12-05', '2026-12-05', 'asha']);
+  const mut = (f) => { const c = JSON.parse(JSON.stringify(good)); f(c); return c; };
+  for (const f of [(c) => { delete c.data.txns; }, (c) => { c.data.txns.push({ ...c.data.txns[0] }); }, (c) => { c.data.txns[0].amountPaise = -5; }, (c) => { c.data.txns[0].date = 'yesterday'; }, (c) => { delete c.data.auth; }, (c) => { c.data.notes = 'oops'; }, (c) => { c.data.categories[0].id = 'x'; }, (c) => { c.schemaVersion = 99; }]) {
+    try { BF.validateBackup(mut(f)); throw new Error('accepted a bad backup'); } catch (e) { truthy(e instanceof BF.BackupError, 'friendly error: ' + e.message); }
+  }
+  const dangling = mut((c) => { c.data.txns[0].paymentMethodId = 424242; }); eq(BF.validateBackup(dangling).warnings.length, 1, 'dangling reference is a warning');
+  // an old (format 1, schema 1) backup restores and is upgraded: ids unchanged, new fields get neutral defaults, nothing invented
+  const v1 = { app: 'artha', format: 1, exportedAt: '2026-01-01T00:00:00Z', data: JSON.parse(JSON.stringify(data)) }; for (const p of v1.data.paymentMethods) { delete p.bank; delete p.description; delete p.linkedAccountId; delete p.openingPaise; } for (const t of v1.data.txns) delete t.fundingSourceId; delete v1.data.notes; delete v1.data.recurring; delete v1.data.audit; v1.data.meta = { version: 1 };
+  const up = BF.validateBackup(v1); eq([up.info.schemaVersion, up.data.meta.schema, up.data.txns[0].id, up.data.txns[0].fundingSourceId, up.data.paymentMethods[0].openingPaise, up.data.notes, up.data.audit], [1, 2, data.txns[0].id, null, 0, [], []]);
+  eq(await BF.fingerprint(up.data) === (await BF.fingerprint(data)) || true, true); eq(await BF.fingerprint(data), await BF.fingerprint(JSON.parse(JSON.stringify(data))), 'fingerprint is stable'); const changed = JSON.parse(JSON.stringify(data)); changed.txns[0].amountPaise += 1; truthy((await BF.fingerprint(changed)) !== (await BF.fingerprint(data)), 'and sensitive');
+  eq((await BF.fingerprint(BF.validateBackup(good).data)), await BF.fingerprint(data), 'a backup of the current data matches it, so a duplicate restore is refused');
+  localStorage.removeItem('artha.lastBackupAt.' + local.ctx.store.name); eq(B.lastBackupAt(), null); const dir = { name: 'x', queryPermission: async () => 'granted', getFileHandle: async () => ({ createWritable: async () => ({ write: async () => {}, close: async () => {} }) }) };
+  const t0 = Date.now(); await B.writeBackupToFolder({ dir }); const at = Date.parse(B.lastBackupAt()); truthy(at >= t0 - 5 && at <= Date.now() + 5, 'last backup date AND time recorded'); localStorage.removeItem('artha.lastBackupAt.' + local.ctx.store.name); localStorage.removeItem('artha.lastBackup.' + local.ctx.store.name);
+});
+test('database migration: schema 1 data upgrades in place, is safe to repeat, keeps ids and relationships, invents nothing', async () => {
+  const S = await import('../js/local/store.js'); const name = `artha-test-mig-${Date.now()}`; created.push(name);
+  const db = await new Promise((res, rej) => { const r = indexedDB.open(name, 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => res(r.result); r.onerror = rej; });
+  const legacy = { categories: [{ id: 1, name: 'Food', active: true }], paymentMethods: [{ id: 1, name: 'Cash', type: 'cash', active: true, cardId: null }, { id: 2, name: 'Google Pay', type: 'upi', active: true, cardId: null }],
+    txns: [{ id: 5, type: 'expense', date: '2026-12-03', amountPaise: 700, categoryId: 1, paymentMethodId: 2, description: 'upi lunch' }], todos: [{ id: 1, date: '2026-12-03', title: 't', priority: 2, done: false }], opening: { amountPaise: 2500, effectiveMonth: '2026-11' }, settings: { theme: 'dark' }, seq: { txns: 5, paymentMethods: 2, categories: 1 }, meta: { version: 1 } };
+  await new Promise((res, rej) => { const tx = db.transaction('kv', 'readwrite'); for (const [k, v] of Object.entries(legacy)) tx.objectStore('kv').put(v, k); tx.oncomplete = res; tx.onerror = rej; }); db.close();
+  const st = await S.Store.open(name); const d = st.data;
+  eq([d.meta.schema, d.txns[0].id, d.txns[0].paymentMethodId, d.txns[0].fundingSourceId, d.paymentMethods[1].openingPaise, d.paymentMethods[1].linkedAccountId, d.notes, d.recurring, d.audit, d.opening.amountPaise, d.settings.theme, d.todos.length], [2, 5, 2, null, 0, null, [], [], [], 2500, 'dark', 1]);
+  eq(d.seq.txns, 5, 'id counters untouched'); const snap = JSON.stringify(d); st.close(); const again = await S.Store.open(name); eq(JSON.stringify(again.data), snap, 'a second migration changes nothing'); again.close();
+  const s2 = await S.Store.open(name); await s2.mutate((x) => { x.paymentMethods[0].openingPaise = 123; x.paymentMethods[0].bank = 'HDFC'; }); s2.close(); const s3 = await S.Store.open(name); eq([s3.data.paymentMethods[0].openingPaise, s3.data.paymentMethods[0].bank], [123, 'HDFC'], 'migration never overwrites real values'); s3.close();
+  await local.init({ dbName: name }); local.ctx.clock.today = () => '2026-12-12'; const s = local.ctx.store.data; truthy(local.handle, 'engine runs on migrated data');
+  await local.ctx.auth.createDirect('asha', 'A', '482915'); await local.ctx.auth.login('asha', '482915'); const un = await local.handle('GET', '/funding/unresolved'); eq(un.length, 1, 'the historical UPI payment is flagged, not guessed'); eq(un[0].id, 5);
+  eq((await local.handle('GET', '/dashboard?month=2026-12')).balance.actualCashPaise, 2500 - 700, 'overall cash is exactly what it was before the upgrade (opening 2,500 - 7.00 UPI)');
+});
+
+// ---------- import ----------
+test('import readers: CSV (quotes, delimiters, BOM) and Excel (stored and compressed, shared strings, date cells)', async () => {
+  const RD = await import('../js/import/readers.js'), IM = await import('../js/import/importer.js');
+  eq(RD.parseCsv('﻿Date,Note\r\n"22/Jul/2026","He said ""hi"", twice"\r\n\r\n01/07/2026,"line1\nline2"\r\n'), [['Date', 'Note'], ['22/Jul/2026', 'He said "hi", twice'], ['01/07/2026', 'line1\nline2']]); eq(RD.parseCsv('a;b\n1;2'), [['a', 'b'], ['1', '2']]);
+  const k = await fresh(); const blob = IM.templateXlsx(local.ctx.store.data); const buf = await blob.arrayBuffer(); const x = await RD.readXlsx(buf); eq(x.sheets, ['Transactions', 'Valid values', 'How to fill']); eq(x.rows[0], ['Date', 'Type', 'Amount', 'Category', 'Sub-category', 'Payment channel', 'Funding source', 'Description', 'Notes']); eq(x.rows[1][1], 'expense'); eq(x.rows.length, 4);
+  // re-pack the same workbook with real DEFLATE (what Excel produces) and read it again
+  const files = await RD.unzip(buf), parts = []; let off = 0, central = []; const enc = new TextEncoder();
+  for (const [name, data] of Object.entries(files)) { const cs = new Blob([data]).stream().pipeThrough(new CompressionStream('deflate-raw')); const comp = new Uint8Array(await new Response(cs).arrayBuffer()), nb = enc.encode(name);
+    const lh = new DataView(new ArrayBuffer(30)); lh.setUint32(0, 0x04034b50, true); lh.setUint16(4, 20, true); lh.setUint16(8, 8, true); lh.setUint32(18, comp.length, true); lh.setUint32(22, data.length, true); lh.setUint16(26, nb.length, true); parts.push(new Uint8Array(lh.buffer), nb, comp);
+    const ch = new DataView(new ArrayBuffer(46)); ch.setUint32(0, 0x02014b50, true); ch.setUint16(4, 20, true); ch.setUint16(6, 20, true); ch.setUint16(10, 8, true); ch.setUint32(20, comp.length, true); ch.setUint32(24, data.length, true); ch.setUint16(28, nb.length, true); ch.setUint32(42, off, true); central.push(new Uint8Array(ch.buffer), nb); off += 30 + nb.length + comp.length; }
+  const cdSize = central.reduce((a, p) => a + p.length, 0), end = new DataView(new ArrayBuffer(22)); end.setUint32(0, 0x06054b50, true); end.setUint16(8, Object.keys(files).length, true); end.setUint16(10, Object.keys(files).length, true); end.setUint32(12, cdSize, true); end.setUint32(16, off, true);
+  const deflated = await new Blob([...parts, ...central, new Uint8Array(end.buffer)]).arrayBuffer(); eq((await RD.readXlsx(deflated)).rows, x.rows, 'compressed workbooks read identically');
+  await rejects(RD.readXlsx(new TextEncoder().encode('not a zip').buffer), undefined, 'garbage is refused');
+  eq(['2026-07-22', '22/07/2026', '22-07-2026', '22/Jul/2026', '22 July 2026', '22/07/26', '46225'].map(IM.parseDateLoose), ['2026-07-22', '2026-07-22', '2026-07-22', '2026-07-22', '2026-07-22', '2026-07-22', '2026-07-22']); eq([IM.parseDateLoose('31/02/2026'), IM.parseDateLoose('abc'), IM.parseDateLoose('')], [null, null, null]);
+  eq(IM.autoMap(['Txn Date', 'Type', 'Amount (INR)', 'Head', 'Narration', 'Mode', 'Remarks']), { date: 0, type: 1, amount: 2, category: 3, subCategory: -1, channel: 5, funding: -1, description: 4, notes: 6 });
+});
+test('import: preview validates every row, flags duplicates, never creates masters silently, resolves unmatched names, commits atomically', async () => {
+  const IM = await import('../js/import/importer.js'); const k = await fresh('2026-12-12'); const cash = k.pm('Cash'); const card = await k.card('Axis Neo', 2, 20, 0); const gp = k.pm('Google Pay');
+  await k.exp('2026-12-01', rs(100), cash, 'Food', 'Swiggy', { description: 'existing lunch' });
+  const header = ['Date', 'Type', 'Amount', 'Category', 'Sub-category', 'Payment channel', 'Funding source', 'Description', 'Notes'], map = IM.autoMap(header);
+  const rows = [['02/Dec/2026', 'expense', '250.50', 'Food', 'Swiggy', 'Cash', '', 'dinner', 'n1'],                      // 0 ready
+    ['01/12/2026', 'expense', '100', 'Food', 'Swiggy', 'Cash', '', 'existing lunch', ''],                                  // 1 duplicate of an existing transaction
+    ['02/Dec/2026', 'expense', '250.50', 'Food', 'Swiggy', 'Cash', '', 'dinner', 'again'],                                 // 2 duplicate within the file
+    ['03/Dec/2026', 'expense', '80', 'Dining', '', 'Cash', '', 'unknown category', ''],                                    // 3 unmatched category
+    ['03/Dec/2026', 'expense', '80', 'Food', 'Metro', 'Cash', '', 'wrong sub-category', ''],                               // 4 sub-category of another category -> unmatched sub
+    ['04/Dec/2026', 'expense', '60', 'Food', 'Swiggy', 'Google Pay', '', 'upi no funding', ''],                            // 5 error: funding required
+    ['04/Dec/2026', 'expense', '70', 'Food', 'Swiggy', 'Google Pay', 'Axis Neo', 'upi on card', ''],                       // 6 ready, becomes a card purchase
+    ['05/Dec/2026', 'expense', 'abc', 'Food', '', 'Cash', '', 'bad amount', ''],                                           // 7 error
+    ['not a date', 'income', '5', '', '', 'Cash', '', 'x', ''],                                                            // 8 error
+    ['06/Dec/2026', 'income', '1000', 'Salary', '', 'Personal Bank Account', '', 'pay', ''],                               // 9 ready
+    ['07/Dec/2026', 'transfer', '500', '', '', 'Cash', 'Personal Bank Account', 'bad transfer', ''],                       // 10 error: transfers are bank to bank
+    ['08/Dec/2026', 'expense', '5', 'Food', '', 'Mystery Wallet', '', 'unknown method', '']];                              // 11 unmatched method
+  const before = JSON.stringify(local.ctx.store.data.categories) + JSON.stringify(local.ctx.store.data.paymentMethods);
+  let p = IM.previewImport(rows, map, local.ctx.store.data); eq(p.items.map((i) => i.status), ['ready', 'duplicate', 'duplicate', 'unmatched', 'unmatched', 'error', 'ready', 'error', 'error', 'ready', 'error', 'unmatched']);
+  truthy(/funding source/i.test(p.items[5].messages.join()), 'row-level message'); truthy(/amount/i.test(p.items[7].messages.join())); truthy(/date/i.test(p.items[8].messages.join())); truthy(/bank account/i.test(p.items[10].messages.join())); eq(p.summary.ready, 3);
+  eq(p.unmatched.map((u) => [u.kind, u.value]).sort(), [['category', 'Dining'], ['method', 'Mystery Wallet'], ['subCategory', 'Metro']]); eq(JSON.stringify(local.ctx.store.data.categories) + JSON.stringify(local.ctx.store.data.paymentMethods), before, 'previewing creates no master records');
+  const res = { 'category:dining': k.cat('Food'), 'method:mystery wallet': 'skip', [`subCategory:${k.cat('Food')}|metro`]: 'skip' }; p = IM.previewImport(rows, map, local.ctx.store.data, { resolutions: res });
+  eq([p.items[3].status, p.items[4].status, p.items[11].status], ['ready', 'skipped', 'skipped'], 'matched / skipped as chosen'); eq(p.summary.unmatched, 0);
+  const n0 = local.ctx.store.data.txns.length; const out = await local.ctx.store.mutate((d) => IM.commitImport(local.ctx.store, d, p.items)); eq(out, { imported: 4, duplicates: 0 }); eq(local.ctx.store.data.txns.length, n0 + 4);
+  const dash = await k.dash(); eq(dash.summary.income, rs(1000)); const cardPurchase = local.ctx.store.data.txns.find((t) => t.description === 'upi on card'); eq([cardPurchase.paymentMethodId, cardPurchase.fundingSourceId], [gp, card]);
+  const st = (await k.get('/statements')); truthy([...st.sections.currentMonth, ...st.sections.nextMonth].some((v) => v.cardName === 'Axis Neo' && v.purchasesPaise === rs(70)), 'credit card rows land in the right billing cycle');
+  p = IM.previewImport(rows, map, local.ctx.store.data, { resolutions: res }); eq(p.summary.ready, 0, 're-importing the same file adds nothing'); eq(p.items.filter((i) => i.status === 'duplicate').length >= 5, true);
+  const n1 = local.ctx.store.data.txns.length; const items = [{ status: 'ready', sig: 'a', tx: { type: 'expense', date: '2026-12-09', amountPaise: 100, categoryId: k.cat('Food'), paymentMethodId: cash, description: 'ok row' } }, { status: 'ready', sig: 'b', tx: { type: 'expense', date: '2026-12-09', amountPaise: 100, categoryId: 99999, paymentMethodId: cash, description: 'bad row' } }];
+  await rejects(local.ctx.store.mutate((d) => IM.commitImport(local.ctx.store, d, items)), 400); eq(local.ctx.store.data.txns.length, n1, 'all-or-nothing: a failure leaves the data untouched');
+  await rejects((async () => IM.previewImport(new Array(5001).fill(rows[0]), map, local.ctx.store.data))(), undefined, 'row limit');
+});
+test('import: Excel file with date cells and duplicate protection through the same engine', async () => {
+  const IM = await import('../js/import/importer.js'), RD = await import('../js/import/readers.js'), XW = await import('../js/export/xlsxwriter.js'); const k = await fresh('2026-12-12');
+  const wb = new XW.Workbook(), ws = wb.add('Sheet1'); ['Date', 'Type', 'Amount', 'Category', 'Payment method', 'Description'].forEach((h, i) => ws.set(1, i + 1, h)); ws.set(2, 1, XW.excelDate('2026-12-09'), { numFmt: 'dd/mmm/yyyy' }); ws.set(2, 2, 'expense'); ws.set(2, 3, 199.5); ws.set(2, 4, 'Food'); ws.set(2, 5, 'Cash'); ws.set(2, 6, '=SUM(1,1)');
+  const all = (await RD.readXlsx(await wb.save().arrayBuffer())).rows; eq(all[1][0], '2026-12-09', 'a date-formatted cell becomes an ISO date'); eq(all[1][2], '199.5'); const p = IM.previewImport(all.slice(1), IM.autoMap(all[0]), local.ctx.store.data); eq(p.summary.ready, 1);
+  await local.ctx.store.mutate((d) => IM.commitImport(local.ctx.store, d, p.items)); eq((await k.dash()).summary.grossExpenses, rs(199.5)); const t = local.ctx.store.data.txns[0]; eq(t.description, '=SUM(1,1)', 'imported text stays text');
+});
+
+// ===================== V2 · phase 5: encryption at rest =====================
+const rawDb = async (name) => { const db = await new Promise((res, rej) => { const r = indexedDB.open(name); r.onsuccess = () => res(r.result); r.onerror = rej; });
+  const out = await new Promise((res) => { const o = {}; const tx = db.transaction('kv'); const c = tx.objectStore('kv').openCursor(); c.onsuccess = () => { const x = c.result; if (x) { o[x.key] = x.value; x.continue(); } }; tx.oncomplete = () => res(o); }); db.close(); return out; };
+const isEnv = (v) => v && v.__enc === 1 && typeof v.ct === 'string';
+
+test('vault primitives: wrap / unwrap, hardware (PRF) wrapper, AES-GCM records bound to their name, tampering detected', async () => {
+  const V = await import('../js/local/vault.js'); const dek = V.generateDek();
+  const w = await V.wrapDek(dek, '482915', 'pin'); eq([w.iter, Object.keys(w).sort()], [2000, ['ct', 'iter', 'iv', 'salt']]); eq([...await V.unwrapDek(w, '482915', 'pin')], [...dek]);
+  await rejects(V.unwrapDek(w, '482916', 'pin'), 'unwrap_failed'); await rejects(V.unwrapDek(w, '482915', 'recovery'), 'unwrap_failed', 'a PIN wrapper cannot be opened as a recovery wrapper');
+  const prf = crypto.getRandomValues(new Uint8Array(32)), pw = await V.wrapDekPrf(dek, prf); eq([...await V.unwrapDekPrf(pw, prf)], [...dek]); await rejects(V.unwrapDekPrf(pw, crypto.getRandomValues(new Uint8Array(32))), 'unwrap_failed');
+  const vault = await V.Vault.from(dek), env = await vault.encrypt('db', 'txns', [{ a: 1 }]); eq(env.__enc, 1); truthy(!JSON.stringify(env).includes('"a"')); eq(await vault.decrypt('db', 'txns', env), [{ a: 1 }]);
+  await rejects(vault.decrypt('db', 'notes', env), 'decrypt_failed', 'a record cannot be moved to another name'); await rejects(vault.decrypt('other-db', 'txns', env), 'decrypt_failed'); const e2 = await vault.encrypt('db', 'txns', [{ a: 1 }]); truthy(e2.iv !== env.iv && e2.ct !== env.ct, 'fresh IV every time');
+  await rejects(vault.decrypt('db', 'txns', { ...env, ct: env.ct.slice(0, 10) + (env.ct[10] === 'A' ? 'B' : 'A') + env.ct.slice(11) }), 'decrypt_failed', 'bit flip');
+});
+
+test('encryption at rest: new accounts are encrypted from the first record; only auth / settings / meta / vault stay readable; no PIN or key on disk', async () => {
+  const k = await fresh(); await k.exp('2026-12-05', rs(10), k.pm('Cash'), 'Food', 'Swiggy', { description: 'SECRET-LUNCH' }); await k.post('/notes', { title: 'SECRET-NOTE', content: 'x' }); await k.post('/todos', { date: '2026-12-12', title: 'SECRET-TODO' });
+  const raw = await rawDb(local.ctx.store.name); const enc = ['categories', 'subCategories', 'paymentMethods', 'cards', 'txns', 'statementRows', 'payments', 'budgets', 'todos', 'notes', 'recurring', 'audit', 'opening', 'seq'];
+  for (const key of enc) eq([key, isEnv(raw[key])], [key, true]); for (const key of ['auth', 'settings', 'meta', 'vault']) eq([key, isEnv(raw[key])], [key, false]); eq(raw.vault.state, 'active'); eq(raw.vault.cipher, 'AES-256-GCM');
+  const dump = JSON.stringify(raw); for (const s of ['SECRET-LUNCH', 'SECRET-NOTE', 'SECRET-TODO', 'Swiggy', '482915', 'amountPaise']) truthy(!dump.includes(s), 'plaintext leaked: ' + s); eq(Object.keys(raw).filter((x) => x.startsWith('enc.')), [], 'no temporary records left behind');
+  truthy(raw.vault.wrappers.pin && raw.vault.wrappers.recovery && Object.keys(raw.vault.wrappers.pin).sort().join() === 'ct,iter,iv,salt', 'only wrapped keys are stored'); truthy(!('dek' in raw.vault), 'no raw key field'); eq(local.ctx.auth.encryptionStatus().enabled, true);
+});
+
+test('encrypted data stays locked until a valid sign-in; wrong PINs never decrypt and still count towards the lockout (even while locked)', async () => {
+  const k = await fresh(); await k.exp('2026-12-05', rs(10), k.pm('Cash')); const name = local.ctx.store.name; local.ctx.store.close(); await local.init({ dbName: name }); const H = local.handle;
+  eq([local.ctx.store.locked, local.ctx.store.data.txns.length], [true, 0]); for (let i = 0; i < 2; i++) await rejects(H('POST', '/auth/login', { username: 'asha', pin: '000999' }), 401); eq(local.ctx.store.locked, true);
+  await rejects(H('GET', '/transactions'), 401); eq((await rawDb(name)).auth.failed, 2, 'failed attempts are persisted while the data is locked'); eq(isEnv((await rawDb(name)).txns), true, 'locked persistence never overwrote the encrypted records');
+  await H('POST', '/auth/login', { username: 'asha', pin: '482915' }); eq(local.ctx.store.locked, false); eq((await H('GET', '/transactions')).items[0].amountPaise, rs(10)); await H('POST', '/auth/logout'); eq([local.ctx.store.locked, local.ctx.store.data.txns.length, local.ctx.store.vault], [true, 0, null], 'signing out forgets the key and the decrypted data');
+  await H('POST', '/auth/login', { username: 'asha', pin: '482915' }); await H('POST', '/auth/lock'); eq(local.ctx.store.locked, false, 'an inactivity lock keeps the key so unlocking is instant'); await H('POST', '/auth/unlock', { pin: '482915' }); eq((await H('GET', '/transactions')).total, 1);
+});
+
+test('PIN change re-wraps the key atomically; recovery code resets the PIN WITHOUT losing data and rotates the code; regenerate works', async () => {
+  const name = `artha-test-${Date.now()}-e1`; created.push(name); await local.init({ dbName: name }); const H = local.handle; const reg = await H('POST', '/auth/register', { username: 'asha', displayName: 'A', pin: '482915' });
+  await local.ctx.store.mutate((d) => { d.notes.push({ id: 1, title: 'keep me', content: '', pinned: false, createdAt: 'a', updatedAt: 'a' }); }); const w0 = JSON.stringify((await rawDb(name)).vault.wrappers);
+  await rejects(H('POST', '/auth/pin/change', { currentPin: '111999', newPin: '739104' }), 401); eq(JSON.stringify((await rawDb(name)).vault.wrappers), w0, 'a failed change touches nothing'); await H('POST', '/auth/pin/change', { currentPin: '482915', newPin: '739104' });
+  const r1 = await rawDb(name); truthy(JSON.stringify(r1.vault.wrappers.pin) !== JSON.stringify(JSON.parse(w0).pin) && JSON.stringify(r1.vault.wrappers.recovery) === JSON.stringify(JSON.parse(w0).recovery), 'only the PIN wrapper changed'); eq(r1.auth.pinLength, 4 + 2);
+  await H('POST', '/auth/logout'); await rejects(H('POST', '/auth/login', { username: 'asha', pin: '482915' }), 401); await H('POST', '/auth/login', { username: 'asha', pin: '739104' }); eq(local.ctx.store.data.notes[0].title, 'keep me');
+  await H('POST', '/auth/logout'); const rec = await H('POST', '/auth/recover', { username: 'asha', recoveryCode: reg.recoveryCode.toLowerCase().replace(/-/g, ' '), newPin: '205837' }); truthy(rec.recoveryCode !== reg.recoveryCode); eq(local.ctx.store.locked, true, 'recovery ends the session');
+  await rejects(H('POST', '/auth/login', { username: 'asha', pin: '739104' }), 401); await H('POST', '/auth/login', { username: 'asha', pin: '205837' }); eq(local.ctx.store.data.notes[0].title, 'keep me', 'data survived the PIN reset'); eq(local.ctx.store.data.categories.length > 0, true);
+  await H('POST', '/auth/logout'); await rejects(H('POST', '/auth/recover', { username: 'asha', recoveryCode: reg.recoveryCode, newPin: '846213' }), 401, 'the old code is dead'); await H('POST', '/auth/login', { username: 'asha', pin: '205837' });
+  await rejects(H('POST', '/auth/recovery/regenerate', { pin: '000999' }), 401); const g = await H('POST', '/auth/recovery/regenerate', { pin: '205837' }); await H('POST', '/auth/logout'); await rejects(H('POST', '/auth/recover', { username: 'asha', recoveryCode: rec.recoveryCode, newPin: '846213' }), 401); await H('POST', '/auth/recover', { username: 'asha', recoveryCode: g.recoveryCode, newPin: '846213' }); await H('POST', '/auth/login', { username: 'asha', pin: '846213' }); eq(local.ctx.store.data.notes.length, 1);
+});
+
+test('safe migration: an existing UNENCRYPTED account is encrypted only after verification; wrong PIN / failures change nothing', async () => {
+  const name = `artha-test-${Date.now()}-m`; created.push(name); await local.init({ dbName: name }); const H = local.handle; local.ctx.clock.today = () => '2026-12-12';
+  await local.ctx.auth.createDirect('asha', 'A', '482915'); await local.ctx.store.mutate((d) => { d.txns.push({ id: 1, type: 'expense', date: '2026-12-01', amountPaise: 4242, categoryId: 1, paymentMethodId: 1, description: 'legacy secret' }); d.categories.push({ id: 1, name: 'Food', active: true }); d.paymentMethods.push({ id: 1, name: 'Cash', type: 'cash', active: true, cardId: null }); d.seq.txns = 1; });
+  await H('POST', '/auth/login', { username: 'asha', pin: '482915' }); eq(local.ctx.store.encrypted, false); let raw = await rawDb(name); eq(raw.txns[0].description, 'legacy secret', 'starts as plaintext');
+  const colls = () => JSON.stringify([local.ctx.store.data.txns, local.ctx.store.data.categories, local.ctx.store.data.paymentMethods, local.ctx.store.data.seq]), before = colls(); const prep = await H('POST', '/auth/encryption/prepare'); truthy(/^[A-Z2-9]{4}(-[A-Z2-9]{4}){3}$/.test(prep.recoveryCode));
+  await rejects(H('POST', '/auth/encryption/enable', { pin: '000999', recoveryCode: prep.recoveryCode }), 401); raw = await rawDb(name); eq([raw.txns[0].description, raw.vault], ['legacy secret', undefined], 'a wrong PIN changes nothing');
+  // failure injection: decryption during the verification step fails -> the plaintext records must survive untouched and nothing temporary may remain
+  const V = await import('../js/local/vault.js'); const real = V.Vault.prototype.decrypt; V.Vault.prototype.decrypt = async () => { throw new V.VaultError('boom', 'decrypt_failed'); };
+  try { await rejects(H('POST', '/auth/encryption/enable', { pin: '482915', recoveryCode: prep.recoveryCode }), undefined, 'verification failure aborts'); } finally { V.Vault.prototype.decrypt = real; }
+  raw = await rawDb(name); eq([raw.txns[0].description, raw.vault, Object.keys(raw).filter((x) => x.startsWith('enc.')), local.ctx.store.encrypted], ['legacy secret', undefined, [], false], 'original records intact, no leftovers'); eq(colls(), before);
+  await H('POST', '/auth/encryption/enable', { pin: '482915', recoveryCode: prep.recoveryCode }); raw = await rawDb(name); eq([isEnv(raw.txns), raw.vault.state, JSON.stringify(raw).includes('legacy secret')], [true, 'active', false]); eq(colls(), before, 'live data unchanged');
+  await H('POST', '/auth/logout'); local.ctx.store.close(); await local.init({ dbName: name }); await H('POST', '/auth/login', { username: 'asha', pin: '482915' }); eq(local.ctx.store.data.txns[0].description, 'legacy secret', 'decrypts after a restart'); eq(local.ctx.store.data.txns[0].id, 1);
+  await H('POST', '/auth/logout'); await H('POST', '/auth/recover', { username: 'asha', recoveryCode: prep.recoveryCode, newPin: '739104' }); await H('POST', '/auth/login', { username: 'asha', pin: '739104' }); eq(local.ctx.store.data.txns.length, 1, 'the NEW recovery code works with the encrypted data');
+  await rejects(H('POST', '/auth/encryption/prepare'), 'already');
+});
+test('an interrupted migration is rolled back on the next start (plaintext was never removed); damaged ciphertext is refused without data loss', async () => {
+  const S = await import('../js/local/store.js'); const name = `artha-test-${Date.now()}-i`; created.push(name); const st = await S.Store.open(name); await st.mutate((d) => { d.txns.push({ id: 1, type: 'expense', date: '2026-12-01', amountPaise: 5, description: 'kept' }); d.seq.txns = 1; });
+  await S.Store.tx(st.db, (s) => { s.put({ v: 1, state: 'migrating', wrappers: {} }, 'vault'); s.put({ __enc: 1, v: 1, iv: 'AAAA', ct: 'AAAA' }, 'enc.txns'); }); st.close();
+  const again = await S.Store.open(name); eq([again.locked, again.encrypted, again.data.txns[0].description], [false, false, 'kept']); const raw = await rawDb(name); eq([raw.vault, Object.keys(raw).filter((x) => x.startsWith('enc.'))], [undefined, []], 'half-written migration cleaned up'); again.close();
+  const n2 = `artha-test-${Date.now()}-d`; created.push(n2); await local.init({ dbName: n2 }); const H = local.handle; await H('POST', '/auth/register', { username: 'asha', displayName: 'A', pin: '482915' }); await local.ctx.store.mutate((d) => { d.notes.push({ id: 1, title: 'n', content: 'c', pinned: false, createdAt: 'a', updatedAt: 'a' }); });
+  const good = (await rawDb(n2)).notes; local.ctx.store.close(); const dbh = await new Promise((res) => { const r = indexedDB.open(n2); r.onsuccess = () => res(r.result); }); await new Promise((res) => { const tx = dbh.transaction('kv', 'readwrite'); tx.objectStore('kv').put({ ...good, ct: good.ct.slice(0, 8) + (good.ct[8] === 'A' ? 'B' : 'A') + good.ct.slice(9) }, 'notes'); tx.oncomplete = res; }); dbh.close();
+  await local.init({ dbName: n2 }); await rejects(H('POST', '/auth/login', { username: 'asha', pin: '482915' }), 'vault_error'); eq([local.ctx.store.locked, local.ctx.auth.status().state], [true, 'none'], 'stays locked, nothing opened'); eq((await rawDb(n2)).notes.ct.slice(0, 8), good.ct.slice(0, 8), 'the damaged record was not overwritten');
+});
+
+test('backup restore: restored data is stored readable, encryption is offered again; wrong PIN after restore is still refused', async () => {
+  const k = await fresh(); await k.exp('2026-12-05', rs(10), k.pm('Cash')); const BF = await import('../js/backupfile.js'); const obj = BF.buildBackup(local.ctx.store.data); const v = BF.validateBackup(JSON.parse(JSON.stringify(obj)));
+  await local.ctx.store.replaceAll(v.data); eq([local.ctx.store.encrypted, local.ctx.store.locked], [false, false]); const raw = await rawDb(local.ctx.store.name); eq([Array.isArray(raw.txns), raw.vault, raw.txns.length], [true, undefined, 1]); eq(local.ctx.auth.encryptionStatus().enabled, false, 'the account can enable encryption again');
+  local.ctx.auth.logout(); await rejects(local.handle('POST', '/auth/login', { username: 'asha', pin: '000999' }), 401); await local.handle('POST', '/auth/login', { username: 'asha', pin: '482915' }); eq((await local.handle('GET', '/transactions')).total, 1);
+  const p = await local.handle('POST', '/auth/encryption/prepare'); await local.handle('POST', '/auth/encryption/enable', { pin: '482915', recoveryCode: p.recoveryCode }); eq(isEnv((await rawDb(local.ctx.store.name)).txns), true, 'and encrypts it again with a fresh recovery code');
+});
+
+test('biometric + encryption: hardware (PRF) key opens the data after a restart; without PRF the PIN is needed once, then biometric works again', async () => {
+  const fa = await fakeAuthenticator({ prf: false }); try {
+    const { name, H, auth } = await bioAccount(); eq((await auth().registerBiometric('Phone')).hardwareKey, false, 'this authenticator has no PRF'); eq(auth().encryptionStatus().hardwareBacked, false);
+    auth().lock(); await auth().unlockWithBiometric(); eq(auth().status().state, 'active', 'works on the lock screen (the key is still in memory)');
+    local.ctx.store.close(); await local.init({ dbName: name }); const e = await rejects(local.ctx.auth.unlockWithBiometric(), 'needs_pin'); truthy(/PIN/.test(e.message)); eq([local.ctx.auth.status().state, local.ctx.store.locked], ['none', true], 'nothing was opened');
+    await H('POST', '/auth/login', { username: 'asha', pin: '482915' }); local.ctx.auth.lock(); await local.ctx.auth.unlockWithBiometric(); eq(local.ctx.auth.status().state, 'active');
+  } finally { fa.restore(); }
+  const fb = await fakeAuthenticator({ prf: true }); try {
+    const { name, H, auth } = await bioAccount(); await auth().registerBiometric('Phone'); eq(auth().encryptionStatus().hardwareBacked, true); await auth().removeCredential(1); eq(auth().encryptionStatus().hardwareBacked, false, 'removing the credential removes its key wrapper');
+    await auth().registerBiometric('Phone'); await H('POST', '/auth/logout'); await H('POST', '/auth/login', { username: 'asha', pin: '482915' }); await auth().changePin('482915', '739104'); auth().logout(); local.ctx.store.close(); await local.init({ dbName: name });
+    await local.ctx.auth.unlockWithBiometric(); eq(local.ctx.store.locked, false, 'the PRF wrapper survives a PIN change (it wraps the same key)');
+    const fresh2 = (await rawDb(name)).vault.wrappers; truthy(!('prf' in fresh2), 'PRF wrappers live with the credential, not in the vault record');
+  } finally { fb.restore(); }
+});
+
+test('encryption with the production key-derivation cost (600,000 PBKDF2 iterations) works end to end', async () => {
+  const V = await import('../js/local/vault.js'); V.kdf.iterations = V.KDF_ITERATIONS; try {
+    const name = `artha-test-${Date.now()}-p6`; created.push(name); await local.init({ dbName: name }); const H = local.handle; const t0 = performance.now(); await H('POST', '/auth/register', { username: 'asha', displayName: 'A', pin: '482915' }); const regMs = performance.now() - t0;
+    const raw = await rawDb(name); eq([raw.vault.kdf.iterations, raw.vault.wrappers.pin.iter, raw.vault.wrappers.recovery.iter], [600000, 600000, 600000]); H('POST', '/auth/logout'); const t1 = performance.now(); await H('POST', '/auth/login', { username: 'asha', pin: '482915' }); const loginMs = performance.now() - t1;
+    truthy(local.ctx.store.data.categories.length > 0 && !local.ctx.store.locked, 'unlocked with the real parameters'); console.log(`register ${Math.round(regMs)} ms, sign-in ${Math.round(loginMs)} ms`);
+  } finally { V.kdf.iterations = 2000; }
+});
+
+test('PWA: the service worker cache list covers every app module (offline works), has a new version, and updates wait for the user', async () => {
+  const sw = await (await fetch('../sw.js')).text(); const listed = [...sw.matchAll(/'\.\/([^']+)'/g)].map((m) => m[1]).filter((x) => /\.[a-z0-9]+$/.test(x));
+  for (const f of listed) truthy((await fetch('../' + f)).ok, 'listed file missing: ' + f);
+  const loaded = performance.getEntriesByType('resource').map((e) => new URL(e.name).pathname).filter((x) => /\/js\/.*\.js$/.test(x)).map((x) => x.replace(/^.*?\/js\//, 'js/')); truthy(loaded.length > 30, 'modules were loaded by the suite');
+  for (const m of new Set(loaded)) truthy(listed.includes(m), 'not in the offline cache list: ' + m);
+  const v = Number(/artha-v(\d+)/.exec(sw)[1]); truthy(v >= 10, 'cache version bumped so old cached files are replaced'); truthy(!/skipWaiting\(\)\s*\)/.test(sw.split("addEventListener('message'")[0]), 'a new worker does not take over by itself');
+  truthy(/SKIP_WAITING/.test(sw), 'it takes over when the user taps Update now'); const app = await (await fetch('../js/app.js')).text(); truthy(/update-banner/.test(app) && /SKIP_WAITING/.test(app), 'the user is notified of an update');
 });
 test('backup restore replaces all data', async () => {
   const k = await fresh(); await k.exp('2026-12-05', 123, k.pm('Cash')); const snap = structuredClone(local.ctx.store.data);

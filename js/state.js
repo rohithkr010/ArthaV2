@@ -26,4 +26,12 @@ export const pms = ({ cards = true, activeOnly = true, keep } = {}) =>
   state.meta.paymentMethods.filter((p) => (cards || p.type !== 'credit_card') && (!activeOnly || p.active || p.id === keep));
 export const pmName = (id) => state.meta.paymentMethods.find((p) => p.id === id)?.name || '';
 export const catName = (id) => state.meta.categories.find((c) => c.id === id)?.name || '';
-export const PM_TYPES = { cash: 'Cash', upi: 'UPI', bank: 'Bank Account', debit_card: 'Debit Card', credit_card: 'Credit Card', other: 'Other' };
+export const PM_TYPES = { cash: 'Cash', upi: 'UPI', tap_pay: 'Tap & Pay', bank: 'Bank Account', debit_card: 'Debit Card', credit_card: 'Credit Card', other: 'Other' };
+export const CHANNELS = ['upi', 'tap_pay'], FUNDING = ['bank', 'debit_card', 'credit_card'];
+export const pmType = (id) => state.meta.paymentMethods.find((p) => p.id === Number(id))?.type;
+export const isChannel = (id) => CHANNELS.includes(pmType(id));
+/** Active bank / cash accounts (the only things a transfer, income, refund or card-bill payment may use). */
+export const accountsOf = (types = ['bank', 'cash'], keep) => state.meta.paymentMethods.filter((p) => types.includes(p.type) && (p.active || p.id === keep));
+/** What may fund a UPI / Tap & Pay payment: active bank accounts, debit cards and credit cards (never another channel or cash). */
+export const fundingChoices = (keep) => state.meta.paymentMethods.filter((p) => FUNDING.includes(p.type) && (p.active || p.id === keep));
+export const typeLabel = (p) => `${p.name} · ${PM_TYPES[p.type]}`;
