@@ -11,7 +11,7 @@ const handlers = { locked: () => {}, auth: () => {} };
 export const onSession = (h) => Object.assign(handlers, h);
 
 export async function api(method, path, body) {
-  try { return await handle(method, path, body); }
+  try { const res = await handle(method, path, body); if (method !== 'GET' && typeof dispatchEvent === 'function') dispatchEvent(new Event('artha-data-changed')); return res; }
   catch (x) {
     const e = new ApiError(x.status ?? 500, x.code ?? 'error', x.message || 'Request failed');
     if (!(x instanceof ApiException)) console.error(x);

@@ -18,6 +18,32 @@ import { sumBy } from './util.js';
 
 export const isAccountType = (t) => t === PM.bank || t === PM.cash;
 
+/** Every dated cash movement and the account it belongs to (null = cannot be attributed). kind: credits | debits | tin | tout. */
+function forEachMovement(s, fn) {
+  for (const t of s.txns) {
+    if (t.type === TX.income) fn(t.date, s.accountOfPm(t.paymentMethodId), 'credits', t.amountPaise);
+    else if (t.type === TX.expense) { if (!s.isCardTxn(t)) fn(t.date, s.accountOfTxn(t), 'debits', t.amountPaise); }
+    else if (t.type === TX.refund) { const o = t.linkedTxnId != null ? s.txById.get(t.linkedTxnId) : null; if (o && !s.isCardTxn(o)) fn(t.date, s.accountOfPm(t.paymentMethodId), 'credits', t.amountPaise); }
+    else if (t.type === TX.transfer) { fn(t.date, s.accountOfPm(t.paymentMethodId), 'tout', t.amountPaise); fn(t.date, s.accountOfPm(t.toPaymentMethodId), 'tin', t.amountPaise); }
+  }
+  for (const p of s.payments) fn(p.paymentDate, s.accountOfPm(p.fromPaymentMethodId), 'debits', p.amountPaise);   // card bill settlements
+}
+
+/**
+ * The lowest END-OF-DAY balance one account reaches from `from` onward (what can still be spent from that date without ever going below zero).
+ * Each account is judged on its own: other accounts' money never covers it. Its opening balance counts from the opening month and may itself be negative.
+ */
+export function minBalanceFrom(s, accountId, from) {
+  const start = s.openingFrom(), acct = s.pmById.get(accountId); if (!acct) return 0;
+  const at = from > start ? from : start, byDay = new Map();
+  forEachMovement(s, (date, id, kind, paise) => { if (id === accountId && date >= start) byDay.set(date, (byDay.get(date) ?? 0) + (kind === 'credits' || kind === 'tin' ? paise : -paise)); });
+  let running = acct.openingPaise || 0, lowest = null;
+  for (const day of [...byDay.keys()].sort()) { if (day > at) break; running += byDay.get(day); }          // the balance at the end of `at`
+  lowest = running;
+  for (const day of [...byDay.keys()].sort()) if (day > at) { running += byDay.get(day); if (running < lowest) lowest = running; }
+  return lowest;
+}
+
 export function accountBalances(s, asOf, { from = null } = {}) {
   const start = s.openingFrom();
   const accounts = s.paymentMethods.filter((p) => isAccountType(p.type));
@@ -28,14 +54,8 @@ export function accountBalances(s, asOf, { from = null } = {}) {
   const bucket = (id, date) => { const b = id != null && acc.has(id) ? acc.get(id) : un; return date < rangeFrom ? b.pre : b.cur; };
   const inRange = (d) => d >= start && d <= asOf;
 
-  for (const t of s.txns) {
-    if (!inRange(t.date)) continue;
-    if (t.type === TX.income) bucket(s.accountOfPm(t.paymentMethodId), t.date).credits += t.amountPaise;
-    else if (t.type === TX.expense) { if (!s.isCardTxn(t)) bucket(s.accountOfTxn(t), t.date).debits += t.amountPaise; }
-    else if (t.type === TX.refund) { const o = t.linkedTxnId != null ? s.txById.get(t.linkedTxnId) : null; if (o && !s.isCardTxn(o)) bucket(s.accountOfPm(t.paymentMethodId), t.date).credits += t.amountPaise; }
-    else if (t.type === TX.transfer) { bucket(s.accountOfPm(t.paymentMethodId), t.date).tout += t.amountPaise; bucket(s.accountOfPm(t.toPaymentMethodId), t.date).tin += t.amountPaise; }
-  }
-  for (const p of s.payments) if (inRange(p.paymentDate)) bucket(s.accountOfPm(p.fromPaymentMethodId), p.paymentDate).debits += p.amountPaise;   // card bill settlements
+  const field = { credits: 'credits', debits: 'debits', tin: 'tin', tout: 'tout' };
+  forEachMovement(s, (date, id, kind, paise) => { if (inRange(date)) bucket(id, date)[field[kind]] += paise; });
 
   const net = (o) => o.credits - o.debits + o.tin - o.tout;
   // a period that ends before the opening balances take effect has no opening (the ledger agrees: cash before the opening month is 0)

@@ -8,4 +8,5 @@ import * as rec from '/js/views/recurring.js';
 import * as notes from '/js/views/notes.js';
 import * as acct from '/js/views/accountpanel.js';
 import * as sumd from '/js/views/summarydetails.js';
-window.__t = { api, forms, state, util, rec, notes, acct, sumd };
+import * as bellm from '/js/views/notifications.js';
+window.__t = { api, forms, state, util, rec, notes, acct, sumd, bellm };

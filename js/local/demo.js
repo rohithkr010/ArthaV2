@@ -39,7 +39,7 @@ export async function seedDemo(ctx) {
       // UPI / Tap & Pay payments are funded by a bank account unless a card is given
       const funding = o.funding ?? (o.pm === upi || o.pm === tap ? bank : null);
       return F.saveTxn(store, d, null, { type, date, amountPaise: paise, description, categoryId: o.cat ?? null, subCategoryId: o.sub ?? null, paymentMethodId: o.pm ?? null, fundingSourceId: funding, toPaymentMethodId: o.to ?? null,
-        source: o.source ?? null, notes: o.notes ?? null, linkedTxnId: o.link ?? null, billDueDate: o.billDue ?? null, clientRequestId: 'demo-' + (++n) }).id;
+        source: o.source ?? null, notes: o.notes ?? null, linkedTxnId: o.link ?? null, billDueDate: o.billDue ?? null, clientRequestId: 'demo-' + (++n) }, { skipBalanceCheck: true }).id;   // sample history, not live entry: it is not held to the balance rule
     };
     const exp = (date, paise, desc, c, sb, pmid, notes) => add(date, TX.expense, paise, desc, { cat: cat(c), sub: sub(c, sb), pm: pmid, notes });
     const rnd = rng(2026); const R = (lo, hi) => (lo + Math.floor(rnd() * (hi - lo + 1))) * 100;
@@ -106,7 +106,7 @@ export async function seedDemo(ctx) {
       let payDate = v.dueDate <= today ? D.addDays(v.dueDate, -1) : today;
       if (payDate < v.statementDate) payDate = v.statementDate;
       if (payDate > today) continue;
-      F.payStatement(store, d, v.key, { date: payDate, fromPaymentMethodId: bank, notes: 'Paid in full', clientRequestId: 'demo-pay-' + v.key }, today);
+      F.payStatement(store, d, v.key, { date: payDate, fromPaymentMethodId: bank, notes: 'Paid in full', clientRequestId: 'demo-pay-' + v.key }, today, { skipBalanceCheck: true });
     }
     F.saveTodo(store, d, null, { date: today, title: "Review this month's budget", description: 'Check Food and Shopping progress', priority: 1 });
     F.saveTodo(store, d, null, { date: today, title: 'Pay electricity bill', priority: 2 });

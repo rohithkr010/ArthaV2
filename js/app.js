@@ -9,6 +9,7 @@ import { maybePromptEncryption } from './views/encryption.js';
 import { openTxnForm, openRefundForm, pickStatementToPay } from './forms.js';
 import { cardForm } from './views/master.js';
 import { openAccountForm } from './views/accountpanel.js';
+import { createBell } from './views/notifications.js';
 
 const NAV = [
   { id: 'dashboard', label: 'Dashboard', icon: '🏠' }, { id: 'transactions', label: 'Transactions', icon: '🧾' }, { id: 'cards', label: 'Credit Cards', icon: '💳' },
@@ -68,6 +69,7 @@ document.addEventListener('visibilitychange', async () => {
 });
 
 // ---------- shell ----------
+let bell = null;
 function mountShell() {
   shellMounted = true;
   const side = h('nav', { class: 'side', 'aria-label': 'Main' }, h('a', { class: 'brand', href: '#/dashboard', 'aria-label': 'Artha \u2013 go to the dashboard' }, h('span', { class: 'logo', style: { width: '36px', height: '36px', fontSize: '20px', borderRadius: '11px', background: 'linear-gradient(135deg,#4f46e5,#7c3aed)', color: '#fff', display: 'grid', placeItems: 'center' } }, '₹'), 'Artha'),
@@ -77,8 +79,9 @@ function mountShell() {
     ...['dashboard', 'transactions', 'cards', 'budgets'].map((id) => { const n = NAV.find((x) => x.id === id); return h('a', { href: '#/' + id, dataset: { nav: id } }, h('span', { class: 'ico' }, n.icon), n.label.replace('Credit ', '')); }),
     h('button', { onclick: openMore, dataset: { nav: 'more' } }, h('span', { class: 'ico' }, '☰'), 'More'));
   const main = h('main', { class: 'main', id: 'view', tabindex: -1 });
+  bell = createBell({ onChanged: () => route() });
   const top = h('header', { class: 'topbar' }, h('a', { class: 'topbrand', href: '#/dashboard', 'aria-label': 'Artha \u2013 go to the dashboard' }, h('span', { class: 'lg' }, '\u20B9'), 'Artha'), h('span', { class: 'title', id: 'ttl' }, ''), status?.demo ? h('a', { class: 'chip due', href: location.pathname, title: 'Leave the demo', style: { textDecoration: 'none' } }, 'DEMO DATA · exit') : null,
-    h('button', { class: 'btn ghost sm', 'aria-label': 'Lock app', onclick: lockNow }, '🔒'));
+    bell.button, h('button', { class: 'btn ghost sm', 'aria-label': 'Lock app', onclick: lockNow }, '🔒'));
   const fab = h('button', { class: 'fab', type: 'button', 'aria-label': 'Add income or expense' }, '+');   // its icon, label and action are set per page by applyFab()
   root.replaceChildren(h('div', { class: 'shell' }, side, h('div', null, top, main)), bottom, fab);
   addEventListener('hashchange', route); route();
@@ -111,7 +114,7 @@ async function route() {
   document.getElementById('ttl').textContent = def.label;
   document.title = `${def.label} · Artha`;
   document.querySelectorAll('[data-nav]').forEach((a) => a.classList.toggle('on', a.dataset.nav === def.id || (a.dataset.nav === 'more' && MORE.includes(def.id))));
-  applyFab(def.id);
+  applyFab(def.id); bell?.refresh();
   const view = document.getElementById('view'); const token = ++renderToken;
   cleanup?.(); cleanup = null; view.replaceChildren(spinner());
   try {

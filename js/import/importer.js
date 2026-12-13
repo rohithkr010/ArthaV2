@@ -49,13 +49,13 @@ const TYPES = { income: 'income', expense: 'expense', transfer: 'transfer' };
  * Validates every row. Returns { items, unmatched, summary }. items[i].status: ready | duplicate | error | unmatched | skipped.
  * resolutions: { 'category:food': 12 | 'skip', 'method:gpay': 3, 'funding:hdfc': 4, 'subCategory:12|swiggy': 8 }.
  */
-export function previewImport(rows, mapping, data, { resolutions = {}, includeDuplicates = false } = {}) {
+export function previewImport(rows, mapping, data, { resolutions = {}, includeDuplicates = false, enforceBalance = true } = {}) {
   if (rows.length > MAX_ROWS) throw new Error(`A file can have at most ${MAX_ROWS} rows. Split it into smaller files.`);
   const cats = new Map(data.categories.map((c) => [norm(c.name), c])), pms = new Map(data.paymentMethods.map((p) => [norm(p.name), p]));
   const subs = new Map(data.subCategories.map((s) => [`${s.categoryId}|${norm(s.name)}`, s]));
   const sigOf = (t) => [t.date, t.type, t.amountPaise, t.paymentMethodId, (t.type === 'transfer' ? t.toPaymentMethodId : t.fundingSourceId) || 0, norm(t.description)].join('|');
   const seen = new Set(data.txns.map(sigOf)), unmatched = new Map(), items = [];
-  const work = JSON.parse(JSON.stringify(data)); let counter = 2_000_000_000; const shim = { nextId: () => ++counter };
+  const work = JSON.parse(JSON.stringify(data)); let counter = 2_000_000_000; const shim = { nextId: () => ++counter, enforceBalance };
   const get = (row, key) => (mapping[key] >= 0 ? String(row[mapping[key]] ?? '').trim() : '');
   const need = (kind, value, extra = '') => { const k = `${kind}:${extra}${norm(value)}`; const r = unmatched.get(k) || { key: k, kind, value, count: 0, context: extra }; r.count++; unmatched.set(k, r); };
   const resolve = (kind, value, found, extra = '') => {
@@ -65,6 +65,7 @@ export function previewImport(rows, mapping, data, { resolutions = {}, includeDu
     return { missing: true };
   };
 
+  const pending = [];   // rows that passed the checks above; they are tried against the balances in DATE order below, whatever order the file lists them in
   rows.forEach((row, i) => {
     const line = i + 2, msgs = [], item = { line, row, status: 'ready', messages: msgs, tx: null };
     items.push(item);
@@ -91,9 +92,14 @@ export function previewImport(rows, mapping, data, { resolutions = {}, includeDu
     if (skip) { item.status = 'skipped'; msgs.push('Skipped as chosen.'); return; }
     const sig = sigOf(tx); item.sig = sig; item.tx = tx;
     if (seen.has(sig) && !includeDuplicates) { item.status = 'duplicate'; msgs.push('Looks like a duplicate of an existing or earlier transaction.'); return; }
-    try { saveTxn(shim, work, null, { ...tx, clientRequestId: undefined }); seen.add(sig); }
-    catch (e) { item.status = 'error'; msgs.push(e.message); }
+    seen.add(sig); pending.push(item);
   });
+  // every real transaction rule (including the per-account balance rule) is applied to a throw-away copy, oldest first and income before spending on the same day
+  const rank = (t) => (t.type === 'income' ? 0 : t.type === 'transfer' ? 1 : 2);
+  for (const it of [...pending].sort((a, b) => (a.tx.date < b.tx.date ? -1 : a.tx.date > b.tx.date ? 1 : rank(a.tx) - rank(b.tx)))) {
+    try { saveTxn(shim, work, null, { ...it.tx, clientRequestId: undefined }); }
+    catch (e) { it.status = 'error'; it.messages.push(e.message); }
+  }
 
   const count = (s) => items.filter((x) => x.status === s).length;
   return { items, unmatched: [...unmatched.values()], summary: { total: items.length, ready: count('ready'), duplicate: count('duplicate'), error: count('error'), unmatched: count('unmatched'), skipped: count('skipped') } };
@@ -102,8 +108,8 @@ export function previewImport(rows, mapping, data, { resolutions = {}, includeDu
 /** Records every ready row inside the caller's atomic mutation: one failure rolls the whole import back. Returns { imported, duplicates }. */
 export function commitImport(store, d, items) {
   let imported = 0, duplicates = 0;
-  for (const it of items) {
-    if (it.status !== 'ready') continue;
+  const rank = (t) => (t.type === 'income' ? 0 : t.type === 'transfer' ? 1 : 2);   // oldest first, income before spending on the same day: the same order the preview checked
+  for (const it of items.filter((x) => x.status === 'ready').sort((a, b) => (a.tx.date < b.tx.date ? -1 : a.tx.date > b.tx.date ? 1 : rank(a.tx) - rank(b.tx)))) {
     const res = saveTxn(store, d, null, { ...it.tx, clientRequestId: 'imp:' + it.sig });
     if (res.duplicate) duplicates++; else imported++;
   }

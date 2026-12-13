@@ -267,3 +267,15 @@ input[type=time]{width:100%;padding:11px 12px;border-radius:12px;border:1px soli
 .rpt-presets{max-width:100%}.rpt-presets .seg{flex-wrap:wrap}.rpt-presets .seg button{flex:1 1 auto}
 .rpt-tabs{flex-wrap:wrap;overflow:visible}.rpt-tabs button{flex:1 1 auto}
 .rpt-foot{flex-wrap:wrap}
+
+/* ---- v16: notification bell (top right) ---- */
+:root{--z-pop:80}
+.bell{position:relative;min-width:40px;min-height:36px}
+.bell .bell-ico{font-size:19px;line-height:1}
+.bell-badge{position:absolute;top:-3px;right:-3px;min-width:18px;height:18px;padding:0 5px;border-radius:99px;background:var(--primary);color:#fff;font-size:11px;font-weight:800;line-height:18px;text-align:center;box-shadow:0 0 0 2px var(--bg)}
+.bell.has-overdue .bell-badge{background:#dc2626}
+.bell-panel{position:fixed;z-index:var(--z-pop);top:calc(var(--top-h) + 6px + env(safe-area-inset-top));right:10px;width:min(400px,calc(100vw - 20px));max-height:calc(100vh - var(--top-h) - 24px);display:flex;flex-direction:column;background:var(--surface);border:1px solid var(--border);border-radius:16px;box-shadow:0 14px 40px rgba(0,0,0,.35);overflow:hidden}
+.bell-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px 8px;border-bottom:1px solid var(--border);flex:none}
+.bell-body{overflow-y:auto;overscroll-behavior:contain;padding:4px 10px 12px;-webkit-overflow-scrolling:touch}
+.bell-sec{font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;padding:10px 2px 2px}
+.bell-body .item .s{white-space:normal}

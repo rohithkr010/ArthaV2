@@ -25,6 +25,7 @@ let seq = 0; const created = [];
 async function fresh(today = '2026-12-12') {
   const name = `artha-test-${Date.now()}-${seq++}`; created.push(name);
   await local.init({ dbName: name });
+  local.ctx.store.enforceBalance = false;   // test-only seam: the older fixtures below spend from accounts they never funded; the balance rule has its own tests (guardKit) that switch it on
   local.ctx.clock.today = () => today; local.ctx.clock.now = () => Date.parse(today + 'T06:00:00Z');
   const call = (m, p, b) => local.handle(m, p, b);
   await call('POST', '/auth/register', { username: 'asha', displayName: 'Asha', pin: '482915' });
@@ -489,8 +490,8 @@ test('UI: expense, UPI and Tap & Pay entries through the real form save exactly 
     const fill = async (sh, { amount = '123.45', method, fund, desc }) => { u.type(sh.querySelector('.amount-input'), amount); const cat = u.ctl(sh, 'Category'); cat.value = cat.options[1].value; cat.dispatchEvent(new Event('change', { bubbles: true })); if (method) u.pick(u.ctl(sh, 'Payment method'), method); if (fund) u.pick(u.ctl(sh, 'Funding source'), fund); if (desc) u.type(u.ctl(sh, 'Description'), desc); };
     let n0 = await total();
     // cash expense: this is the exact path that raised "Cannot read properties of undefined (reading 'textContent')"
-    let sh = await u.open(); await fill(sh, { method: 'Cash', desc: 'UI-cash' }); u.btn('Save', sh).click(); await u.closed();
-    eq(await total(), n0 + 1, 'one record'); let [t] = await txnsByDesc(api, 'UI-cash'); eq([t.amountPaise, t.type, t.paymentMethodId, t.fundingSourceId ?? null], [12345, 'expense', pm('Cash').id, null]);
+    let sh = await u.open(); await fill(sh, { method: 'Personal Bank Account', desc: 'UI-cash' }); u.btn('Save', sh).click(); await u.closed();
+    eq(await total(), n0 + 1, 'one record'); let [t] = await txnsByDesc(api, 'UI-cash'); eq([t.amountPaise, t.type, t.paymentMethodId, t.fundingSourceId ?? null], [12345, 'expense', pm('Personal Bank Account').id, null]);
     // missing mandatory fields: explained, nothing saved, form stays open and usable
     n0 = await total(); sh = await u.open(); u.type(sh.querySelector('.amount-input'), '10'); u.ctl(sh, 'Payment method').value = ''; u.btn('Save', sh).click(); await sleep(250);
     eq(u.alertText(sh), 'Choose a payment method.'); eq(await total(), n0, 'nothing saved'); truthy(u.sheet(), 'the form stays open');
@@ -535,7 +536,7 @@ test('UI: income and fund transfer save once; transfers are bank-only, never inc
 test('UI: repeated Save clicks create ONE transaction; Save & add another resets the form; editing keeps the count; failed saves leave nothing behind', async () => {
   const f = await freshApp(); try {
     const u = drive(f), api = await u.api(); const total = async () => (await api.get('/transactions?pageSize=1')).total;
-    const fill = (sh, desc, amount = '40') => { u.type(sh.querySelector('.amount-input'), amount); const cat = u.ctl(sh, 'Category'); cat.value = cat.options[1].value; cat.dispatchEvent(new Event('change', { bubbles: true })); u.pick(u.ctl(sh, 'Payment method'), 'Cash'); u.type(u.ctl(sh, 'Description'), desc); };
+    const fill = (sh, desc, amount = '40') => { u.type(sh.querySelector('.amount-input'), amount); const cat = u.ctl(sh, 'Category'); cat.value = cat.options[1].value; cat.dispatchEvent(new Event('change', { bubbles: true })); u.pick(u.ctl(sh, 'Payment method'), 'Savings Account'); u.type(u.ctl(sh, 'Description'), desc); };
     let n0 = await total(), sh = await u.open(); fill(sh, 'UI-triple'); const save = u.btn('Save', sh), again = u.btn('Save & add another', sh); save.click(); save.click(); again.click(); save.click(); await u.closed(); await sleep(300);
     eq(await total(), n0 + 1, 'three or four taps = one transaction'); eq((await txnsByDesc(api, 'UI-triple')).length, 1);
     // Save & add another
@@ -543,7 +544,7 @@ test('UI: repeated Save clicks create ONE transaction; Save & add another resets
     eq(await total(), n0 + 1); const sh2 = u.sheet(); truthy(sh2, 'the form stays open'); eq([sh2.querySelector('.amount-input').value, u.ctl(sh2, 'Description').value], ['', ''], 'the form is reset'); truthy(!u.btn('Save', sh2).disabled && !u.btn('Save & add another', sh2).disabled, 'buttons are usable again');
     fill(sh2, 'UI-again-2', '41'); u.btn('Save', sh2).click(); await u.closed(); eq(await total(), n0 + 2); eq((await txnsByDesc(api, 'UI-again-1')).length + (await txnsByDesc(api, 'UI-again-2')).length, 2);
     // a save the database rejects is reported as a failure and leaves nothing: the 'Cash' method is made inactive after the form was filled
-    const methods = (await api.get('/bootstrap')).meta?.paymentMethods ?? (await api.get('/bootstrap')).paymentMethods; const cash = methods.find((p) => p.name === 'Cash');
+    const methods = (await api.get('/bootstrap')).meta?.paymentMethods ?? (await api.get('/bootstrap')).paymentMethods; const cash = methods.find((p) => p.name === 'Savings Account');
     n0 = await total(); sh = await u.open(); fill(sh, 'UI-rejected'); await api.put('/payment-methods/' + cash.id, { ...cash, active: false }); u.btn('Save', sh).click(); await sleep(500);
     truthy(u.alertText(sh).length > 0 && /inactive|active|payment method/i.test(u.alertText(sh)), 'a rejected save is explained: ' + u.alertText(sh)); eq(await total(), n0, 'no record created'); truthy(!u.btn('Save', sh).disabled, 'Save is usable again');
     // an error AFTER a successful save (the screen refresh) is never reported as a failed save and never causes a second record
@@ -986,6 +987,159 @@ test('REPORTS layout: every filter has a visible label and fits; nothing overlap
   } finally { f.remove(); }
 });
 
+// ===================== per-account balance rule: an expense may never take an account below zero =====================
+const guardKit = async (today = '2026-12-20', month = '2026-12') => {
+  const k = await fresh(today); local.ctx.store.enforceBalance = true;                                     // the REAL rule (fresh() switches it off for older fixtures)
+  await k.put('/opening-balance', { effectiveMonth: month });
+  k.acct = async (name, openingPaise, type = 'bank') => { const id = await mkPm(k, name, type, { bank: 'Bank' }); await k.put('/accounts/' + id + '/opening', { amountPaise: openingPaise }); return id; };
+  k.bal = async (id, m = month) => (await k.get('/accounts?month=' + m)).rows.find((r) => r.id === id).balancePaise;
+  k.spend = (date, paise, pm, extra = {}) => k.exp(date, paise, pm, 'Food', undefined, extra);
+  k.state = () => { const x = local.ctx.store.data; return { txns: x.txns.length, audit: x.audit.length, seq: x.seq.txns }; };
+  return k;
+};
+const insufficient = (name, avail, amount, label = 'Expense') => `Insufficient balance in ${name}. Available: ${Money.format(avail)}. ${label}: ${Money.format(amount)}.`;
+
+test('BALANCE RULE: positive balance: spend up to exactly the balance, never beyond; the message names the account, what is available and the amount', async () => {
+  const k = await guardKit(); const a = await k.acct('Account A', rs(500)); const before = k.state();
+  const e = await rejects(k.spend('2026-12-05', rs(600), a), 'insufficient_balance'); eq(e.message, 'Insufficient balance in Account A. Available: ₹500.00. Expense: ₹600.00.', 'the specified wording (with the account name)');
+  eq([k.state(), await k.bal(a)], [before, rs(500)], 'a rejected expense leaves no record, no audit entry, no used id and no balance change');
+  await k.spend('2026-12-05', rs(300), a); eq(await k.bal(a), rs(200)); await rejects(k.spend('2026-12-06', rs(200.01), a), 'insufficient_balance');
+  await k.spend('2026-12-06', rs(200), a); eq(await k.bal(a), 0, 'exactly the balance is allowed'); const z = await rejects(k.spend('2026-12-07', 1, a), 'insufficient_balance'); eq(z.message, insufficient('Account A', 0, 1), 'one paisa more is not');
+});
+
+test('BALANCE RULE: zero balance accepts no expense; amounts must be greater than zero; paise are exact', async () => {
+  const k = await guardKit(); const a = await k.acct('Account A', 0); const r = await rejects(k.spend('2026-12-05', rs(10), a), 'insufficient_balance'); eq(r.message, insufficient('Account A', 0, rs(10)));
+  for (const bad of [0, -100]) await rejects(k.spend('2026-12-05', bad, a), 400, 'amount ' + bad);
+  const b = await k.acct('Account B', 30);                                                          // 0.30 rupees
+  await k.spend('2026-12-05', 10, b); await k.spend('2026-12-05', 20, b); eq(await k.bal(b), 0, '0.30 - 0.10 - 0.20 = exactly 0 (no floating point)'); await rejects(k.spend('2026-12-05', 1, b), 'insufficient_balance');
+});
+
+test('BALANCE RULE: a negative opening balance is valid and kept; it blocks expenses and shows its real value; income recovers it', async () => {
+  const k = await guardKit(); const a = await k.acct('Account A', -rs(500)); eq(await k.bal(a), -rs(500), 'a negative opening is accepted and not turned into zero');
+  const e = await rejects(k.spend('2026-12-05', rs(1), a), 'insufficient_balance'); truthy(e.message.includes('Available: -₹500.00'), 'the real negative balance is shown, not zero: ' + e.message); eq(e.message, insufficient('Account A', -rs(500), rs(1)));
+  await k.post('/transactions', { type: 'income', date: '2026-12-06', amountPaise: rs(700), source: 'Pay', paymentMethodId: a }); eq(await k.bal(a), rs(200), '-500 + 700 = 200');
+  await k.spend('2026-12-07', rs(200), a); eq(await k.bal(a), 0); await rejects(k.spend('2026-12-08', 1, a), 'insufficient_balance');
+  const m = (await k.get('/accounts?month=2026-12')).rows.find((r) => r.id === a); eq(m.initialOpeningPaise, -rs(500), 'the opening stays what was entered, independent of the transactions');
+  await k.put('/accounts/' + a + '/opening', { amountPaise: -rs(900) }); eq(await k.bal(a), -rs(900) + rs(700) - rs(200), 'editing an opening balance is configuration: never rejected, even if it makes history negative');
+  await k.put('/accounts/' + a + '/opening', { amountPaise: 0 }); await k.put('/accounts/' + a + '/opening', { amountPaise: -rs(500) });
+  const BF = await import('../js/backupfile.js'); const v = BF.validateBackup(JSON.parse(JSON.stringify(BF.buildBackup(JSON.parse(JSON.stringify(local.ctx.store.data)))))); await local.ctx.store.replaceAll(v.data); eq((await k.get('/accounts?month=2026-12')).rows.find((r) => r.id === a).initialOpeningPaise, -rs(500), 'kept through backup and restore');
+});
+
+test('BALANCE RULE: every account stands alone; another account\'s money never covers an expense', async () => {
+  const k = await guardKit(); const poor = await k.acct('Poor', 0), rich = await k.acct('Rich', rs(1000000)); await rejects(k.spend('2026-12-05', rs(1), poor), 'insufficient_balance', 'the total across accounts is irrelevant');
+  await k.spend('2026-12-05', rs(1), rich); eq([await k.bal(poor), await k.bal(rich)], [0, rs(999999)]);
+  const cash = k.pm('Cash'); await rejects(k.spend('2026-12-05', rs(1), cash), 'insufficient_balance', 'cash is an account of its own'); await k.put('/accounts/' + cash + '/opening', { amountPaise: rs(50) }); await k.spend('2026-12-05', rs(50), cash); await rejects(k.spend('2026-12-05', 1, cash), 'insufficient_balance');
+});
+
+test('BALANCE RULE: edits: a change may not create or deepen a negative balance; harmless edits always work, even on an overdrawn account', async () => {
+  const k = await guardKit(); const a = await k.acct('Account A', rs(500)), b = await k.acct('Account B', rs(10000)), c = await k.acct('Account C', 0); const e = await k.spend('2026-12-05', rs(400), a);
+  const edit = (id, over) => k.put('/transactions/' + id, { type: 'expense', date: '2026-12-05', amountPaise: rs(400), categoryId: k.cat('Food'), paymentMethodId: a, description: 'x', ...over });
+  const r = await rejects(edit(e.id, { amountPaise: rs(600) }), 'insufficient_balance'); eq(r.message, insufficient('Account A', rs(500), rs(600)), 'available counts the account WITHOUT the entry being edited');
+  await edit(e.id, { amountPaise: rs(500) }); eq(await k.bal(a), 0); await edit(e.id, { amountPaise: rs(100) }); eq(await k.bal(a), rs(400), 'a lower amount is fine');
+  await edit(e.id, { paymentMethodId: b, amountPaise: rs(100) }); eq([await k.bal(a), await k.bal(b)], [rs(500), rs(9900)], 'moving it to another account follows THAT account\'s balance'); await rejects(edit(e.id, { paymentMethodId: c, amountPaise: rs(100) }), 'insufficient_balance');
+  await k.put('/accounts/' + b + '/opening', { amountPaise: -rs(300) });                          // the account is now overdrawn through no entry of its own
+  await edit(e.id, { description: 'renamed', paymentMethodId: b, amountPaise: rs(100) }); await edit(e.id, { categoryId: k.cat('Transport'), description: 'renamed', paymentMethodId: b, amountPaise: rs(100) }); eq((await k.get('/transactions/' + e.id)).transaction.description, 'renamed', 'unrelated edits on an overdrawn account still work');
+  await rejects(edit(e.id, { amountPaise: rs(101), paymentMethodId: b }), 'insufficient_balance', 'but making it worse does not');
+});
+
+test('BALANCE RULE: dates: the balance on the expense date counts, and a back-dated expense may not push a later day below zero', async () => {
+  const k = await guardKit(); const a = await k.acct('Account A', rs(100)); await k.post('/transactions', { type: 'income', date: '2026-12-10', amountPaise: rs(500), source: 'Pay', paymentMethodId: a });
+  await rejects(k.spend('2026-12-05', rs(300), a), 'insufficient_balance', 'on the 5th only 100 is there'); await k.spend('2026-12-12', rs(400), a); eq(await k.bal(a), rs(200));
+  const r = await rejects(k.spend('2026-12-11', rs(300), a), 'insufficient_balance', 'fine on the 11th (600) but the 12th would be -100'); truthy(r.message.includes('Insufficient balance in Account A'));
+  await k.spend('2026-12-11', rs(200), a); eq(await k.bal(a), 0); await k.spend('2026-12-30', 0 + 1, a).then(() => { throw new Error('should have been rejected'); }, (e) => eq(e.code, 'insufficient_balance'));
+});
+
+test('BALANCE RULE: transfers: the sending account must cover it; the receiving account may be negative and recovers', async () => {
+  const k = await guardKit(); const a = await k.acct('Account A', -rs(500)), b = await k.acct('Account B', rs(10000)), tr = (from, to, p, date = '2026-12-06') => k.post('/transactions', { type: 'transfer', date, amountPaise: p, paymentMethodId: from, toPaymentMethodId: to });
+  await tr(b, a, rs(700)); eq([await k.bal(a), await k.bal(b)], [rs(200), rs(9300)], 'a negative account receives a transfer normally: -500 + 700 = 200');
+  const e = await rejects(tr(a, b, rs(300)), 'insufficient_balance'); eq(e.message, insufficient('Account A', rs(200), rs(300), 'Transfer')); await tr(a, b, rs(200)); eq(await k.bal(a), 0);
+  eq((await k.dash('2026-12')).summary.income, 0, 'transfers are neither income nor expense'); const before = k.state(); await rejects(tr(a, b, 1), 'insufficient_balance'); eq(k.state(), before, 'nothing saved');
+});
+
+test('BALANCE RULE: only real account debits are checked: debit cards, UPI and Tap & Pay follow their funding account; credit card purchases are never blocked', async () => {
+  const k = await guardKit(); const a = await k.acct('Account A', rs(100)), zero = await k.acct('Empty Bank', 0); const debit = await mkPm(k, 'Debit A', 'debit_card', { linkedAccountId: a }), gpay = k.pm('Google Pay'), tap = await mkPm(k, 'Tap', 'tap_pay'), card = await k.card('Card X', 2, 20, 0);
+  await rejects(k.spend('2026-12-05', rs(150), debit), 'insufficient_balance', 'a debit card is checked against its linked bank'); await k.spend('2026-12-05', rs(60), debit); eq(await k.bal(a), rs(40));
+  await rejects(k.spend('2026-12-05', rs(50), gpay, { fundingSourceId: a }), 'insufficient_balance', 'UPI funded by the bank'); await k.spend('2026-12-05', rs(40), gpay, { fundingSourceId: a }); eq(await k.bal(a), 0);
+  await rejects(k.spend('2026-12-06', 1, tap, { fundingSourceId: a }), 'insufficient_balance', 'Tap & Pay funded by the bank');
+  await k.spend('2026-12-06', rs(9999), card); await k.spend('2026-12-06', rs(500), gpay, { fundingSourceId: card }); await k.spend('2026-12-06', rs(500), tap, { fundingSourceId: card });
+  eq([await k.bal(a), await k.bal(zero)], [0, 0], 'liability spending never touches an account, so it is not limited by one');
+});
+
+test('BALANCE RULE: income and refunds are always accepted, also into a negative account; a refund restores spending power', async () => {
+  const k = await guardKit(); const a = await k.acct('Account A', rs(100)); const e = await k.spend('2026-12-05', rs(100), a); await rejects(k.spend('2026-12-06', 1, a), 'insufficient_balance');
+  await k.post('/transactions', { type: 'refund', date: '2026-12-07', amountPaise: rs(40), linkedTxnId: e.id, paymentMethodId: a }); eq(await k.bal(a), rs(40)); await k.spend('2026-12-08', rs(40), a); await rejects(k.spend('2026-12-09', 1, a), 'insufficient_balance');
+  await k.put('/accounts/' + a + '/opening', { amountPaise: -rs(1000) }); await k.post('/transactions', { type: 'income', date: '2026-12-10', amountPaise: rs(1), source: 'x', paymentMethodId: a });
+});
+
+test('BALANCE RULE: recurring items and imports obey the same rule; a template can still be saved', async () => {
+  const k = await guardKit(); const a = await k.acct('Account A', 0);
+  await k.post('/recurring', { name: 'Rent', type: 'expense', amountPaise: rs(100), categoryId: k.cat('Food'), paymentMethodId: a, frequency: 'monthly', startDate: '2026-12-10', reminder: true });     // a template is accepted whatever the balance is today
+  const list = await k.get('/recurring'), tpl = (Array.isArray(list) ? list : list.items)[0]; const e = await rejects(k.post(`/recurring/${tpl.id}/record`, {}), 'insufficient_balance'); truthy(/Insufficient balance in Account A/.test(e.message));
+  eq((await k.get('/transactions?pageSize=5')).total, 0, 'nothing recorded'); await k.post('/transactions', { type: 'income', date: '2026-12-09', amountPaise: rs(100), source: 'Pay', paymentMethodId: a }); await k.post(`/recurring/${tpl.id}/record`, {}); eq(await k.bal(a), 0, 'recorded once funded');
+  const I = await import('../js/import/importer.js'); const data = local.ctx.store.data, b = await k.acct('Account B', 0);
+  const csv = ['Date,Type,Amount,Category,Sub-category,Payment channel,Funding source,Description,Notes', '2026-12-12,expense,150,Food,,Account B,,lunch,', '2026-12-12,income,100,,,Account B,,pay,', '2026-12-13,expense,60,Food,,Account B,,snack,', '2026-12-13,expense,60,Food,,Account B,,snack two,'].join('\n');
+  const rows = I.parseCsv ? I.parseCsv(csv) : (await import('../js/import/readers.js')).parseCsv(csv); const header = rows.shift(); const mapping = I.autoMap(header);
+  const pv = I.previewImport(rows, mapping, data); const st = pv.items.map((x) => x.status); eq(st, ['error', 'ready', 'ready', 'error'], 'rows are tried oldest first with income before spending: 150 fails, +100 then 60 passes, the second 60 does not'); truthy(/Insufficient balance in Account B\. Available: ₹40\.00\. Expense: ₹60\.00\./.test(pv.items[3].messages.join(' ')), pv.items[3].messages.join(' '));
+});
+
+test('UI: the form refuses an expense from an empty or overdrawn account with the message, saves nothing and stays open', async () => {
+  const f = await freshApp(); try {
+    const u = drive(f), { api } = await u.mods(); const total = async () => (await api.get('/transactions?pageSize=1')).total; const n0 = await total();
+    const acct = (await api.get('/accounts?month=' + (await u.mods()).state.state.month)).rows.find((r) => r.name === 'Cash'); truthy(acct.balancePaise < 0, 'the demo Cash account is overdrawn (' + acct.balancePaise + ')');
+    const sh = await u.open(); u.type(sh.querySelector('.amount-input'), '100'); const cat = u.ctl(sh, 'Category'); cat.value = cat.options[1].value; cat.dispatchEvent(new Event('change', { bubbles: true })); u.pick(u.ctl(sh, 'Payment method'), 'Cash'); u.btn('Save', sh).click(); await sleep(600);
+    truthy(/Insufficient balance in Cash\. Available: -₹12,269\.00\. Expense: ₹100\.00\./.test(u.alertText(sh)), 'message: ' + u.alertText(sh)); eq(await total(), n0, 'nothing saved'); truthy(u.sheet(), 'the form stays open'); truthy(!u.btn('Save', sh).disabled, 'and can be corrected');
+    u.pick(u.ctl(sh, 'Payment method'), 'Personal Bank Account'); u.btn('Save', sh).click(); await u.closed(); eq(await total(), n0 + 1, 'the same expense from a funded account saves');
+    eq(u.errs, []);
+  } finally { f.remove(); }
+});
+
+// ===================== card-bill payments obey the balance rule; the notification bell =====================
+test('BALANCE RULE: a card-bill payment may not take the paying account below zero (new payments and edits); nothing is written when refused', async () => {
+  const k = await guardKit(); const poor = await k.acct('Poor Bank', rs(100)), rich = await k.acct('Rich Bank', rs(5000)); const card = await k.card('Bill Card', 2, 20, 0); await k.exp('2026-11-20', rs(900), card);
+  const st = (await k.get('/statements')).sections.currentMonth[0]; const before = { payments: local.ctx.store.data.payments.length, rows: local.ctx.store.data.statementRows.length };
+  const e = await rejects(k.post(`/statements/${st.key}/payments`, { date: '2026-12-10', fromPaymentMethodId: poor }), 'insufficient_balance'); eq(e.message, insufficient('Poor Bank', rs(100), rs(900), 'Payment'));
+  eq([local.ctx.store.data.payments.length, local.ctx.store.data.statementRows.length, await k.bal(poor)], [before.payments, before.rows, rs(100)], 'no payment and no statement record written');
+  await k.post(`/statements/${st.key}/payments`, { date: '2026-12-10', fromPaymentMethodId: rich, amountPaise: rs(400) }); eq(await k.bal(rich), rs(4600), 'another account that holds the money can pay'); eq(await k.bal(poor), rs(100), 'the poor account is untouched');
+  const pay = local.ctx.store.data.payments[0]; await rejects(k.put('/payments/' + pay.id, { fromPaymentMethodId: poor }), 'insufficient_balance', 'moving it to an account that cannot cover it'); await rejects(k.put('/payments/' + pay.id, { amountPaise: rs(6000) }), 400);
+  await k.put('/payments/' + pay.id, { amountPaise: rs(500) }); eq(await k.bal(rich), rs(4500), 'a larger payment within the balance is fine');
+  await k.put('/accounts/' + poor + '/opening', { amountPaise: -rs(200) }); const n = await rejects(k.post(`/statements/${st.key}/payments`, { date: '2026-12-11', fromPaymentMethodId: poor, amountPaise: rs(1) }), 'insufficient_balance'); truthy(n.message.includes('Available: -₹200.00'), n.message);
+});
+
+test('NOTIFICATIONS (engine): one list of every reminder, overdue first, each with what is needed to act on it; items leave the list when dealt with', async () => {
+  const k = await guardKit(); eq(await k.get('/notifications'), [], 'nothing to remind about yet'); const bank = await k.acct('Bank', rs(100000)); const card = await k.card('Bell Card', 2, 20, 0); await k.exp('2026-11-20', rs(900), card);
+  const t1 = await k.post('/todos', { title: 'Call the bank', date: '2026-12-19', time: '', priority: 1 }), t2 = await k.post('/todos', { title: 'Old task', date: '2026-12-01', time: '', priority: 2 });
+  await k.post('/recurring', { name: 'Rent', type: 'expense', amountPaise: rs(100), categoryId: k.cat('Food'), paymentMethodId: bank, frequency: 'monthly', startDate: '2026-12-21', reminder: true });
+  const list = await k.get('/notifications'); eq(list.map((x) => x.kind).sort(), ['card', 'recurring', 'todo', 'todo'], 'card bill, two tasks, a recurring item'); eq(new Set(list.map((x) => x.uid)).size, list.length, 'unique ids');
+  eq(list.map((x) => x.level), [...list.map((x) => x.level)].sort((a, b) => (a === 'overdue' ? 0 : 1) - (b === 'overdue' ? 0 : 1)), 'overdue first'); const dash = await k.dash('2026-12'); eq(list.length, dash.reminders.length + dash.recurringDue.length, 'the bell and the dashboard cards count the same reminders');
+  const cardN = list.find((x) => x.kind === 'card'); truthy(cardN.key && cardN.amountPaise === rs(900), 'a card bill carries its statement key and amount'); truthy(list.find((x) => x.kind === 'recurring').recurring.id, 'a recurring item carries its template');
+  await k.put('/todos/' + t2.id, { done: true }); eq((await k.get('/notifications')).length, list.length - 1, 'a completed task leaves the list');
+  await k.post(`/statements/${cardN.key}/payments`, { date: '2026-12-10', fromPaymentMethodId: bank }); eq((await k.get('/notifications')).some((x) => x.kind === 'card'), false, 'a paid card bill leaves the list');
+});
+
+test('NOTIFICATIONS (bell): the count sits top right on every page; the panel lists every reminder; each item opens where it is acted on; the count follows changes', async () => {
+  const f = await freshApp(); try {
+    const u = drive(f), { api, state } = await u.mods(), w = u.w, d = u.d; const bell = () => d.querySelector('.topbar .bell'), badge = () => d.querySelector('.topbar .bell .bell-badge'), panel = () => d.querySelector('.bell-panel');
+    await api.post('/recurring', { name: 'Bell rent', type: 'expense', amountPaise: rs(100), categoryId: (await api.get('/bootstrap')).categories[0].id, paymentMethodId: (await api.get('/bootstrap')).paymentMethods.find((p) => p.name === 'Personal Bank Account').id, frequency: 'monthly', startDate: state.state.today, reminder: true });
+    for (const page of ['dashboard', 'transactions', 'cards', 'accounts', 'reports', 'notes']) { w.location.hash = '#/' + page; await sleep(700); truthy(bell() && !badge().classList.contains('hidden'), 'bell with a count on ' + page); }
+    w.location.hash = '#/dashboard'; await sleep(900); const top = d.querySelector('.topbar').getBoundingClientRect(), br = bell().getBoundingClientRect(); truthy(br.right > top.right - 120 && br.top >= top.top, 'in the top right corner');
+    let api0 = await api.get('/notifications'); bell().click(); await until(panel, 4000, 'the panel');
+    function backupRow() { return !!panel() && [...panel().querySelectorAll('.item')].some((r) => /Back up today/.test(r.innerText)); }
+    const rows = () => [...panel().querySelectorAll('.item')]; eq(rows().length, Number(badge().textContent), 'the count equals the number of reminders listed'); eq(rows().length, api0.length + (backupRow() ? 1 : 0), 'and is every reminder the app knows');
+    truthy(/overdue \(\d+\)/i.test(panel().innerText) && /coming up \(\d+\)/i.test(panel().innerText), 'grouped: overdue and coming up'); eq(bell().getAttribute('aria-expanded'), 'true'); truthy(bell().getAttribute('aria-label').includes(`${badge().textContent} reminder`), 'accessible label carries the count');
+    const click = async (pred, wait) => { const r = rows().find(pred); truthy(r, 'a matching reminder'); r.click(); await until(wait, 8000, 'the action'); };
+    // credit card payment reminder -> Record card payment for that statement
+    const cardItem = api0.find((x) => x.kind === 'card'); await click((r) => r.innerText.includes(cardItem.title), () => d.querySelector('.sheet h2')?.textContent === 'Record card payment'); truthy(d.querySelector('.sheet').innerText.includes(cardItem.title.replace(' bill', '')), 'for that card'); truthy(!panel(), 'the panel closes'); pressKey(u, 'Escape'); await until(() => !d.querySelector('.overlay'), 4000, 'close');
+    bell().click(); await until(panel, 4000, 'panel'); const todoItem = api0.find((x) => x.kind === 'todo'); await click((r) => r.innerText.includes(todoItem.title), () => d.querySelector('.sheet h2')?.textContent === 'Edit task'); eq(d.querySelector('.sheet input[type=text]').value, todoItem.title, 'the task itself opens'); pressKey(u, 'Escape'); await until(() => !d.querySelector('.overlay'), 4000, 'close');
+    bell().click(); await until(panel, 4000, 'panel'); await click((r) => /Bell rent/.test(r.innerText), () => /^Record/.test(d.querySelector('.sheet h2')?.textContent || '')); pressKey(u, 'Escape'); await until(() => !d.querySelector('.overlay'), 4000, 'close');
+    bell().click(); await until(panel, 4000, 'panel'); const billItem = api0.find((x) => x.kind === 'bill'); if (billItem) { await click((r) => r.innerText.includes(billItem.title), () => d.querySelector('.sheet h2')?.textContent === 'Add income / expense'); truthy(d.querySelector('.sheet .amount-input').value.length > 0, 'a bill opens a prefilled expense'); pressKey(u, 'Escape'); await until(() => !d.querySelector('.overlay'), 4000, 'close'); }
+    // closing: Escape, outside click, navigation; focus returns to the bell
+    bell().click(); await until(panel, 4000, 'panel'); pressKey(u, 'Escape'); await until(() => !panel(), 3000, 'Escape closes it'); eq(d.activeElement, bell(), 'focus returns to the bell'); bell().click(); await until(panel, 4000, 'panel'); d.querySelector('#view').dispatchEvent(new w.PointerEvent('pointerdown', { bubbles: true })); await until(() => !panel(), 3000, 'an outside tap closes it');
+    // the count follows changes without a refresh
+    const n0 = Number(badge().textContent); await api.put('/todos/' + todoItem.id, { done: true }); await until(() => Number(badge()?.textContent || 0) === n0 - 1, 6000, 'the count to drop after completing a task');
+    eq(u.errs, []);
+  } finally { f.remove(); }
+});
+
 test('backup folder: latest file is overwritten, once per day; permission is respected', async () => {
   const B = await import('../js/backup.js'); const k = await fresh('2026-12-12'); await k.exp('2026-12-05', 4242, k.pm('Cash')); localStorage.removeItem('artha.lastBackup.' + local.ctx.store.name);
   const files = {}, mkDir = (perm) => ({ name: 'Artha Backups', queryPermission: async () => perm, requestPermission: async () => perm,
@@ -1347,23 +1501,23 @@ test('import: preview validates every row, flags duplicates, never creates maste
     ['07/Dec/2026', 'transfer', '500', '', '', 'Cash', 'Personal Bank Account', 'bad transfer', ''],                       // 10 error: transfers are bank to bank
     ['08/Dec/2026', 'expense', '5', 'Food', '', 'Mystery Wallet', '', 'unknown method', '']];                              // 11 unmatched method
   const before = JSON.stringify(local.ctx.store.data.categories) + JSON.stringify(local.ctx.store.data.paymentMethods);
-  let p = IM.previewImport(rows, map, local.ctx.store.data); eq(p.items.map((i) => i.status), ['ready', 'duplicate', 'duplicate', 'unmatched', 'unmatched', 'error', 'ready', 'error', 'error', 'ready', 'error', 'unmatched']);
+  let p = IM.previewImport(rows, map, local.ctx.store.data, { enforceBalance: false }); eq(p.items.map((i) => i.status), ['ready', 'duplicate', 'duplicate', 'unmatched', 'unmatched', 'error', 'ready', 'error', 'error', 'ready', 'error', 'unmatched']);
   truthy(/funding source/i.test(p.items[5].messages.join()), 'row-level message'); truthy(/amount/i.test(p.items[7].messages.join())); truthy(/date/i.test(p.items[8].messages.join())); truthy(/bank account/i.test(p.items[10].messages.join())); eq(p.summary.ready, 3);
   eq(p.unmatched.map((u) => [u.kind, u.value]).sort(), [['category', 'Dining'], ['method', 'Mystery Wallet'], ['subCategory', 'Metro']]); eq(JSON.stringify(local.ctx.store.data.categories) + JSON.stringify(local.ctx.store.data.paymentMethods), before, 'previewing creates no master records');
-  const res = { 'category:dining': k.cat('Food'), 'method:mystery wallet': 'skip', [`subCategory:${k.cat('Food')}|metro`]: 'skip' }; p = IM.previewImport(rows, map, local.ctx.store.data, { resolutions: res });
+  const res = { 'category:dining': k.cat('Food'), 'method:mystery wallet': 'skip', [`subCategory:${k.cat('Food')}|metro`]: 'skip' }; p = IM.previewImport(rows, map, local.ctx.store.data, { resolutions: res, enforceBalance: false });
   eq([p.items[3].status, p.items[4].status, p.items[11].status], ['ready', 'skipped', 'skipped'], 'matched / skipped as chosen'); eq(p.summary.unmatched, 0);
   const n0 = local.ctx.store.data.txns.length; const out = await local.ctx.store.mutate((d) => IM.commitImport(local.ctx.store, d, p.items)); eq(out, { imported: 4, duplicates: 0 }); eq(local.ctx.store.data.txns.length, n0 + 4);
   const dash = await k.dash(); eq(dash.summary.income, rs(1000)); const cardPurchase = local.ctx.store.data.txns.find((t) => t.description === 'upi on card'); eq([cardPurchase.paymentMethodId, cardPurchase.fundingSourceId], [gp, card]);
   const st = (await k.get('/statements')); truthy([...st.sections.currentMonth, ...st.sections.nextMonth].some((v) => v.cardName === 'Axis Neo' && v.purchasesPaise === rs(70)), 'credit card rows land in the right billing cycle');
-  p = IM.previewImport(rows, map, local.ctx.store.data, { resolutions: res }); eq(p.summary.ready, 0, 're-importing the same file adds nothing'); eq(p.items.filter((i) => i.status === 'duplicate').length >= 5, true);
+  p = IM.previewImport(rows, map, local.ctx.store.data, { resolutions: res, enforceBalance: false }); eq(p.summary.ready, 0, 're-importing the same file adds nothing'); eq(p.items.filter((i) => i.status === 'duplicate').length >= 5, true);
   const n1 = local.ctx.store.data.txns.length; const items = [{ status: 'ready', sig: 'a', tx: { type: 'expense', date: '2026-12-09', amountPaise: 100, categoryId: k.cat('Food'), paymentMethodId: cash, description: 'ok row' } }, { status: 'ready', sig: 'b', tx: { type: 'expense', date: '2026-12-09', amountPaise: 100, categoryId: 99999, paymentMethodId: cash, description: 'bad row' } }];
   await rejects(local.ctx.store.mutate((d) => IM.commitImport(local.ctx.store, d, items)), 400); eq(local.ctx.store.data.txns.length, n1, 'all-or-nothing: a failure leaves the data untouched');
-  await rejects((async () => IM.previewImport(new Array(5001).fill(rows[0]), map, local.ctx.store.data))(), undefined, 'row limit');
+  await rejects((async () => IM.previewImport(new Array(5001).fill(rows[0]), map, local.ctx.store.data, { enforceBalance: false }))(), undefined, 'row limit');
 });
 test('import: Excel file with date cells and duplicate protection through the same engine', async () => {
   const IM = await import('../js/import/importer.js'), RD = await import('../js/import/readers.js'), XW = await import('../js/export/xlsxwriter.js'); const k = await fresh('2026-12-12');
   const wb = new XW.Workbook(), ws = wb.add('Sheet1'); ['Date', 'Type', 'Amount', 'Category', 'Payment method', 'Description'].forEach((h, i) => ws.set(1, i + 1, h)); ws.set(2, 1, XW.excelDate('2026-12-09'), { numFmt: 'dd/mmm/yyyy' }); ws.set(2, 2, 'expense'); ws.set(2, 3, 199.5); ws.set(2, 4, 'Food'); ws.set(2, 5, 'Cash'); ws.set(2, 6, '=SUM(1,1)');
-  const all = (await RD.readXlsx(await wb.save().arrayBuffer())).rows; eq(all[1][0], '2026-12-09', 'a date-formatted cell becomes an ISO date'); eq(all[1][2], '199.5'); const p = IM.previewImport(all.slice(1), IM.autoMap(all[0]), local.ctx.store.data); eq(p.summary.ready, 1);
+  const all = (await RD.readXlsx(await wb.save().arrayBuffer())).rows; eq(all[1][0], '2026-12-09', 'a date-formatted cell becomes an ISO date'); eq(all[1][2], '199.5'); const p = IM.previewImport(all.slice(1), IM.autoMap(all[0]), local.ctx.store.data, { enforceBalance: false }); eq(p.summary.ready, 1);
   await local.ctx.store.mutate((d) => IM.commitImport(local.ctx.store, d, p.items)); eq((await k.dash()).summary.grossExpenses, rs(199.5)); const t = local.ctx.store.data.txns[0]; eq(t.description, '=SUM(1,1)', 'imported text stays text');
 });
 

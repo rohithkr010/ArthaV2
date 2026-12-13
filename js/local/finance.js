@@ -6,6 +6,7 @@ import { Snapshot, PM, PM_ALL, TX, NO_OPENING, FUNDING_TYPES, CHANNEL_TYPES } fr
 import { buildStatements, materializableCycles, validateConfig } from '../core/billing.js';
 import { fail, bad } from '../core/errors.js';
 import { sumBy, sortBy } from '../core/util.js';
+import { minBalanceFrom } from '../core/accounts.js';
 
 export const MAX_PAISE = 100_000_000_000_00; // ₹1,000 crore sanity cap
 const now = () => new Date().toISOString();
@@ -49,7 +50,31 @@ export function audit(store, d, action, txnId, before, after, note) {
 const isAcct = (m) => m.type === PM.bank || m.type === PM.cash;
 
 // ---------- transactions ----------
-export function saveTxn(store, d, id, i) {
+/**
+ * Balance guard. An expense (or the sending side of a transfer) is judged against the ONE account it is paid from; every account stands alone, so
+ * money in another account never covers it. The change is refused when it would make that account's end-of-day balance negative on any day from the
+ * entry's date onward, or make an already negative balance deeper. An account that is exactly at zero therefore accepts no expense, a negative
+ * account accepts none until income or an incoming transfer lifts it, and an edit that does not make things worse (a description, a lower amount)
+ * is always accepted. Credit card purchases are liabilities, not account debits, so they are never checked here. Opening balances are
+ * configuration and may be negative; they are not checked. Nothing is written before this passes.
+ */
+function guardBalance(s, d, store, probe, existing, opts) {
+  if (opts?.skipBalanceCheck || store?.enforceBalance === false) return;
+  const pay = probe.type === 'payment';                                   // a credit card bill paid from an account
+  if (!pay && probe.type !== TX.expense && probe.type !== TX.transfer) return;
+  if (probe.type === TX.expense && s.isCardTxn(probe)) return;
+  const acct = pay ? s.accountOfPm(probe.fromPaymentMethodId) : probe.type === TX.transfer ? s.accountOfPm(probe.paymentMethodId) : s.accountOfTxn(probe);
+  if (acct == null) return;
+  const list = pay ? d.payments : d.txns, id = existing ? existing.id : -1;
+  const next = pay ? { id, paymentDate: probe.date, amountPaise: probe.amountPaise, fromPaymentMethodId: probe.fromPaymentMethodId } : { ...probe, id };
+  const withNext = (rows) => (existing ? rows.map((x) => (x.id === existing.id ? { ...x, ...next } : x)) : [...rows, next]);
+  const key = pay ? 'payments' : 'txns';
+  const before = minBalanceFrom(s, acct, probe.date);
+  const after = minBalanceFrom(snap({ ...d, [key]: withNext(list) }), acct, probe.date);
+  if (after >= 0 || after >= before) return;
+  const available = existing ? minBalanceFrom(snap({ ...d, [key]: list.filter((x) => x.id !== existing.id) }), acct, probe.date) : before;   // what the account has without this entry
+  throw bad(`Insufficient balance in ${s.pmName(acct)}. Available: ${Money.format(available)}. ${pay ? 'Payment' : probe.type === TX.transfer ? 'Transfer' : 'Expense'}: ${Money.format(probe.amountPaise)}.`, 'insufficient_balance');
+}export function saveTxn(store, d, id, i, opts = {}) {
   const s = snap(d);
   let existing = null;
   if (id != null) { existing = s.txById.get(id); if (!existing) throw fail(404, 'not_found', 'Transaction not found.'); }
@@ -136,6 +161,7 @@ export function saveTxn(store, d, id, i) {
     }
   }
 
+  guardBalance(s, d, store, { type, date, amountPaise: amount, paymentMethodId: pm, fundingSourceId: funding, toPaymentMethodId: toPm }, existing, opts);
   const cr = i.clientRequestId && String(i.clientRequestId).trim() ? String(i.clientRequestId).trim() : null;
   if (!existing) {
     const nid = store.nextId('txns');
@@ -347,7 +373,7 @@ export function findStatement(s, key, today) {
 }
 const persistView = (store, d, v) => (v.id != null ? v.id : insertRow(store, d, v.cardId, v.cycleStart, v.statementDate, v.dueDate).id);
 
-export function payStatement(store, d, key, i, today) {
+export function payStatement(store, d, key, i, today, opts = {}) {
   if (i.clientRequestId && String(i.clientRequestId).trim()) { const dup = d.payments.find((p) => p.clientRequestId === String(i.clientRequestId).trim()); if (dup) return dup.id; }
   syncStatements(store, d, today);
   const s = snap(d), v = findStatement(s, key, today);
@@ -362,6 +388,7 @@ export function payStatement(store, d, key, i, today) {
   if (date < v.statementDate) throw bad('Payment date cannot be before the statement date.');
   const pid = idOrNull(i.fromPaymentMethodId), pm = pid != null ? s.pmById.get(pid) : null;
   if (!pm || !pm.active || (pm.type !== PM.bank && pm.type !== PM.cash)) throw bad('Choose the active bank account (or cash) the bill is paid from.');
+  guardBalance(s, d, store, { type: 'payment', date, amountPaise: amount, fromPaymentMethodId: pid }, null, opts);   // the paying account must hold the amount (checked before anything is written)
   const sid = persistView(store, d, v);
   const nid = store.nextId('payments');
   d.payments.push({ id: nid, cardId: v.cardId, statementId: sid, amountPaise: amount, paymentDate: date, fromPaymentMethodId: pid, notes: text(i.notes, 'Notes', 500) || null,
@@ -369,7 +396,7 @@ export function payStatement(store, d, key, i, today) {
   return nid;
 }
 
-export function editPayment(d, id, i, today) {
+export function editPayment(d, id, i, today, store = null) {
   const s = snap(d), p = s.payments.find((x) => x.id === id);
   if (!p) throw fail(404, 'not_found', 'Payment not found.');
   const v = buildStatements(s, today, D.addDays(today, 120)).find((x) => x.id === p.statementId);
@@ -382,6 +409,7 @@ export function editPayment(d, id, i, today) {
   const from = idOrNull(i.fromPaymentMethodId) ?? p.fromPaymentMethodId, pm = from != null ? s.pmById.get(from) : null;
   if (!pm || pm.type === PM.credit || (from !== p.fromPaymentMethodId && (!pm.active || (pm.type !== PM.bank && pm.type !== PM.cash)))) throw bad('Choose an active bank account (or cash) for the payment.');
   const row = d.payments.find((x) => x.id === id);
+  guardBalance(s, d, store, { type: 'payment', date, amountPaise: amount, fromPaymentMethodId: from }, row, {});   // an edit may not take the paying account (or make it) deeper below zero
   Object.assign(row, { amountPaise: amount, paymentDate: date, fromPaymentMethodId: from, notes: i.notes ?? p.notes });
 }
 
@@ -517,7 +545,7 @@ const templateTxn = (t, date, over = {}) => ({
 /** Runs every real transaction rule against a throw-away copy of the data, so a template can never describe an entry that could not be recorded. */
 function dryRun(d, input) {
   const copy = JSON.parse(JSON.stringify(d)); let n = 1_000_000_000;
-  saveTxn({ nextId: () => ++n }, copy, null, { ...input, clientRequestId: undefined, recurringKey: undefined });
+  saveTxn({ nextId: () => ++n }, copy, null, { ...input, clientRequestId: undefined, recurringKey: undefined }, { skipBalanceCheck: true });   // a template is valid whatever the balance is today; the balance is checked when an occurrence is recorded
 }
 export function saveRecurring(store, d, id, i) {
   const name = text(i.name, 'Name', 80, true);

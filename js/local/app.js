@@ -257,7 +257,7 @@ route('GET', '/statements/:key', ({ params }) => {
 });
 route('POST', '/statements/:key/payments', async ({ params, body }) => ({ id: await mutate((d) => F.payStatement(ctx.store, d, params.key, body, today())) }));
 route('PUT', '/statements/:key', async ({ params, body }) => { await mutate((d) => F.overrideStatement(ctx.store, d, params.key, body, today())); return { ok: true }; });
-route('PUT', '/payments/:id', async ({ params, body }) => { await mutate((d) => F.editPayment(d, idp(params), body, today())); return { ok: true }; });
+route('PUT', '/payments/:id', async ({ params, body }) => { await mutate((d) => F.editPayment(d, idp(params), body, today(), ctx.store)); return { ok: true }; });
 route('DELETE', '/payments/:id', async ({ params }) => { await mutate((d) => F.deletePayment(d, idp(params))); return { ok: true }; });
 route('GET', '/payments', () => {
   const s = snapshot(), views = buildStatements(s, today(), D.addMonths(today(), 1));
@@ -322,6 +322,14 @@ route('GET', '/dashboard', ({ q }) => {
     overdueCount: stmts.filter((v) => v.status === 'overdue').length, reminders: buildReminders(s, ctx.store.data.todos, t),
     pinnedNotes: sortBy(ctx.store.data.notes.filter((n) => n.pinned), [(n) => n.updatedAt, 'desc']).map(noteOut), recurringDue: dueTemplates(ctx.store.data.recurring, t, s.settings.dueSoonDays).map((x) => recurOut(x.template, t)).map((r, i) => ({ ...r, level: r.overdue ? 'overdue' : 'soon' })),
     accounts: accountBalances(s, D.endOfMonth(first), { from: first }), openingReview: openingReview(ctx.store.data), budgets: rep.budgets, todosToday: pending, recent: recent.map((x) => toDto(s, x, map, refunds)) };
+});
+// Every reminder in ONE list for the notification bell: card bills, bill / EMI due dates, timed tasks (same rules as the dashboard cards) and recurring items that are due.
+route('GET', '/notifications', () => {
+  const s = snapshot(), t = today(), data = ctx.store.data;
+  const base = buildReminders(s, data.todos, t).map((r) => ({ ...r, uid: r.kind + ':' + r.id }));
+  const recurring = dueTemplates(data.recurring, t, s.settings.dueSoonDays).map((x) => recurOut(x.template, t)).map((r) => ({ kind: 'recurring', uid: 'recurring:' + r.id, id: r.id, title: r.name, date: r.nextDate, time: '', amountPaise: r.amountPaise,
+    level: r.overdue ? 'overdue' : 'soon', daysLeft: D.diffDays(r.nextDate, t), recurring: r }));
+  return sortBy([...base, ...recurring], (r) => (r.level === 'overdue' ? 0 : 1), (r) => r.date, (r) => r.time || '99:99');
 });
 // the records and calculations behind every dashboard summary card for one month (same functions as the cards)
 route('GET', '/dashboard/details', ({ q }) => { const month = q.get('month') && D.isMonth(q.get('month')) ? q.get('month') : D.monthKey(today()); return monthDetails(snapshot(), month, today()); });
