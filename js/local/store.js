@@ -14,7 +14,7 @@ export const emptyData = () => ({
 // Versioned, repeatable data migrations. Nothing is ever deleted or invented: new fields get neutral defaults, existing ids and
 // relationships stay as they were. Historical channel (UPI) payments keep fundingSourceId = null and are flagged for reconciliation.
 // ---------------------------------------------------------------------------------------------------------------------
-export const SCHEMA = 2;
+export const SCHEMA = 3;
 export function migrate(d) {
   const from = d.meta?.schema ?? 1;
   d.meta = { ...(d.meta || {}), version: 1, schema: SCHEMA };
@@ -25,6 +25,17 @@ export function migrate(d) {
   }
   for (const t of d.txns) t.fundingSourceId ??= null;                   // v2: which account / card actually paid (null = same as the method, or unresolved UPI)
   for (const n of ['notes', 'recurring', 'audit']) d.seq[n] ??= d[n].reduce((m, x) => Math.max(m, x.id || 0), 0);
+  // v3: ONE source of truth for opening balances. Before, a single "overall opening balance" (opening.amountPaise) existed next to the per-account ones and
+  // "Unassigned opening" was computed as overall minus accounts, which turned independently entered account balances into a negative Unassigned amount.
+  // Now the opening total is always (sum of account openings) + opening.legacyPaise (genuine funds never allocated to an account). The old figure is recorded, not lost.
+  if (d.opening && d.opening.legacyPaise === undefined) {
+    const old = Number.isInteger(d.opening.amountPaise) ? d.opening.amountPaise : 0;
+    const accounts = d.paymentMethods.reduce((a, p) => a + ((p.type === 'bank' || p.type === 'cash') ? (p.openingPaise || 0) : 0), 0);
+    const remainder = old - accounts, at = new Date().toISOString();
+    const { amountPaise: _dropped, ...rest } = d.opening;
+    if (remainder >= 0) d.opening = { ...rest, legacyPaise: remainder, migration: { at, status: 'confirmed', resolution: remainder ? 'remainder_kept_unallocated' : 'fully_allocated', oldGlobalPaise: old, accountsPaise: accounts } };   // the part not yet in any account stays, as unallocated funds: the total is unchanged
+    else d.opening = { ...rest, legacyPaise: 0, migration: { at, status: 'review', resolution: 'accounts_exceed_old_overall', oldGlobalPaise: old, accountsPaise: accounts } };                                              // the accounts are independent: total = their sum; the user is asked to confirm
+  } else if (d.opening && 'amountPaise' in d.opening) { const { amountPaise: _x, ...rest } = d.opening; d.opening = rest; }
   if (from < SCHEMA) d.meta.migratedAt = new Date().toISOString(), d.meta.migratedFrom = from;
   return d;
 }

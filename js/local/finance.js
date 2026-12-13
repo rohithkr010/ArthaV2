@@ -260,11 +260,36 @@ export function savePaymentMethod(store, d, id, i) {
   return id;
 }
 
-/** Sets the part of the overall opening balance that belongs to one bank / cash account (an allocation: the overall opening balance is unchanged). */
+/**
+ * Sets what ONE bank / cash account started with. It is independent: no other account and no "Unassigned" amount changes, and it is not a
+ * transaction (not income, expense or a transfer). The consolidated opening balance is recalculated from the accounts (see Snapshot).
+ */
 export function setAccountOpening(d, id, paise) {
   const m = d.paymentMethods.find((p) => p.id === id);
   if (!m || (m.type !== PM.bank && m.type !== PM.cash)) throw bad('Opening balances can be set for bank accounts and cash only.');
   m.openingPaise = money0(paise, 'Opening balance');
+}
+/** Moves genuine legacy opening funds (not yet attributed to any account) into one account's opening balance. The consolidated total does not change. */
+export function allocateLegacyOpening(d, accountId, paise) {
+  const m = d.paymentMethods.find((p) => p.id === accountId);
+  if (!m || !m.active || (m.type !== PM.bank && m.type !== PM.cash)) throw bad('Choose an active bank account or cash.');
+  const legacy = d.opening?.legacyPaise || 0;
+  if (!Number.isInteger(paise) || paise <= 0) throw bad('Enter an amount greater than zero.');
+  if (paise > legacy) throw bad('Only the unallocated legacy opening funds can be moved. You can move up to ' + (legacy / 100).toFixed(2) + ' rupees.', 'too_much');
+  d.opening = { ...d.opening, legacyPaise: legacy - paise };
+  m.openingPaise = (m.openingPaise || 0) + paise;
+}
+/**
+ * One-time review that appears after an upgrade when the old single "overall opening balance" was SMALLER than the accounts' own opening
+ * balances (the old rule then showed a negative Unassigned amount). choice 'accounts': the accounts are right (nothing changes).
+ * choice 'keep_old': the old overall figure was real, additional money: it is kept as unallocated legacy funds.
+ */
+export function resolveOpeningReview(d, choice) {
+  const m = d.opening?.migration;
+  if (!m || m.status !== 'review') throw bad('There is nothing to review.');
+  if (choice === 'keep_old') d.opening = { ...d.opening, legacyPaise: (d.opening.legacyPaise || 0) + m.oldGlobalPaise, migration: { ...m, status: 'confirmed', resolution: 'old_overall_kept_as_unallocated', resolvedAt: new Date().toISOString() } };
+  else if (choice === 'accounts') d.opening = { ...d.opening, migration: { ...m, status: 'confirmed', resolution: 'accounts_are_correct', resolvedAt: new Date().toISOString() } };
+  else throw bad('Choose how to resolve the opening balance.');
 }
 export function saveCard(store, d, id, i, today) {
   if (id == null) {
@@ -415,10 +440,11 @@ export function copyBudgets(store, d, from, to) {
   return n;
 }
 
-export function setOpeningBalance(d, amountPaise, month) {
+/** The month from which the opening balances apply. (The opening AMOUNT is not set here: it is the sum of the accounts' opening balances.) */
+export function setOpeningMonth(d, month) {
   if (!D.isMonth(month)) throw bad('Effective month must be YYYY-MM.');
-  if (!Number.isInteger(amountPaise) || Math.abs(amountPaise) > MAX_PAISE) throw bad('Opening balance is out of range.');
-  d.opening = { amountPaise, effectiveMonth: month };
+  d.opening = { legacyPaise: 0, ...d.opening, effectiveMonth: month };
+  delete d.opening.amountPaise;
 }
 
 // ---------- to-do (independent of finance calculations) ----------

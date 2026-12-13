@@ -42,7 +42,7 @@ export function openingCashAt(s, date, events) {
   const start = s.openingFrom();
   if (date < start) return 0;
   events ??= cashEvents(s);
-  return s.opening.amountPaise + sumBy(events.filter((e) => e.date >= start && e.date < date), (e) => e.signedPaise);
+  return s.openingTotalPaise + sumBy(events.filter((e) => e.date >= start && e.date < date), (e) => e.signedPaise);
 }
 
 export const statements = (s, today, horizon) => buildStatements(s, today, horizon ?? D.addDays(today, 75));

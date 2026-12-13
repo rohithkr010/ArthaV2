@@ -8,6 +8,7 @@ import { openStatementDetail } from './cards.js';
 import { openTodoForm } from './todos.js';
 import * as DC from '../core/dates.js';
 import { openNoteView, openNoteForm } from './notes.js';
+import { openAccountDetails, openUnassignedDetails, openingReviewCard } from './accountpanel.js';
 import { recordAsScheduled, modifyAndRecord, skipOccurrence } from './recurring.js';
 import { loadMeta } from '../state.js';
 import { put as putApi } from '../api.js';
@@ -29,10 +30,12 @@ export function monthPicker(onChange) {
 
 export async function render(root, ctx) {
   const body = h('div', { class: 'stack lg' });
-  const load = async () => {
-    body.replaceChildren(skeletons(4));
-    try { draw(body, await get('/dashboard' + qs({ month: state.month })), load, ctx); } catch (e) { if (!e.handled) body.replaceChildren(empty('⚠️', 'Could not load the dashboard', e.message)); }
+  const load = async (quiet) => {                                  // load(true) refreshes in place (no skeleton), keeping the scroll position; anything else shows the skeleton
+    const soft = quiet === true, y = window.scrollY, view = document.getElementById('view'), vy = view?.scrollTop ?? 0;
+    if (!soft) body.replaceChildren(skeletons(4));
+    try { draw(body, await get('/dashboard' + qs({ month: state.month })), load, ctx); if (soft) { window.scrollTo(0, y); if (view) view.scrollTop = vy; } } catch (e) { if (!e.handled) body.replaceChildren(empty('⚠️', 'Could not load the dashboard', e.message)); }
   };
+  load.soft = () => load(true);
   root.append(h('div', { class: 'row between wrap' }, h('div', null, h('h1', null, 'Hello, ' + (state.user?.displayName || '').split(' ')[0]), h('div', { class: 'muted small' }, 'Here is your money at a glance')), monthPicker(load)), h('div', { class: 'row', style: { justifyContent: 'flex-end' } }, h('button', { class: 'btn sm ghost', onclick: () => openCustomize(load) }, '\u2699 Customize dashboard')), body);
   await load();
 }
@@ -118,9 +121,14 @@ function draw(host, d, reload, ctx) {
       h('div', { class: 'row wrap' }, h('button', { class: 'btn sm', onclick: () => openNoteView(n, { onChanged: reload }) }, 'Open'), h('button', { class: 'btn sm', onclick: () => openNoteForm({ note: n, onSaved: reload }) }, '✎ Edit'),
         h('button', { class: 'btn sm', onclick: async () => { try { await put(`/notes/${n.id}/pin`, { pinned: false }); toast('Unpinned'); reload(); } catch (e) { fail(e); } } }, 'Unpin')))))) : null;
 
+  // Account balances: every row (accounts and, only while genuine unassigned records exist, "Unassigned") opens its card in a dialog without leaving the dashboard
+  const soft = reload.soft ?? reload;
+  const openRow = (r) => (r.unassigned ? openUnassignedDetails({ month, onChanged: soft }) : openAccountDetails(r.id, { month, onChanged: soft }));
+  const accountRow = (r) => h('button', { type: 'button', class: 'acct-row', 'aria-label': `${r.name}, balance ${fmt(r.balancePaise)}. Open details`, onclick: () => openRow(r) },
+    h('span', null, r.name), h('span', { class: 'row', style: { gap: '8px' } }, h('b', { class: 'amt ' + (r.balancePaise < 0 ? 'neg' : '') }, fmt(r.balancePaise)), h('span', { class: 'muted', 'aria-hidden': 'true' }, '\u203A')));
   const accountsCard = d.accounts && (d.accounts.rows.length || d.accounts.hasUnassigned) ? h('div', { class: 'card' }, h('div', { class: 'row between' }, h('h2', null, '🏦 Account balances'), h('a', { href: '#/accounts', class: 'small' }, 'Details')),
-    h('div', { class: 'list' }, [...d.accounts.rows.filter((r) => r.active !== false || r.balancePaise), ...(d.accounts.hasUnassigned ? [d.accounts.unassigned] : [])].map((r) => h('div', { class: 'row between', style: { padding: '6px 0', borderBottom: '1px solid var(--border)' } }, h('span', null, r.name), h('b', { class: 'amt ' + (r.balancePaise < 0 ? 'neg' : '') }, fmt(r.balancePaise)))),
-    h('div', { class: 'row between', style: { padding: '8px 0 0' } }, h('b', null, 'Total'), h('b', { class: 'amt' }, fmt(d.accounts.totalPaise))))) : null;
+    h('div', { class: 'list' }, [...d.accounts.rows.filter((r) => r.active !== false || r.balancePaise), ...(d.accounts.hasUnassigned ? [d.accounts.unassigned] : [])].map(accountRow)),
+    h('div', { class: 'row between', style: { padding: '8px 6px 0' } }, h('b', null, 'Total'), h('b', { class: 'amt' }, fmt(d.accounts.totalPaise)))) : null;
 
   const bk = backupDue() && !backupSkippedToday() ? h('div', { class: 'card remind' }, h('div', { class: 'row between' }, h('h2', null, '\uD83D\uDCBE Back up today\u2019s data'), chip('Not backed up today', 'due')),
     h('div', { class: 'small muted' }, folderSupported() ? 'Your data lives only on this device. Save a fresh backup to your Artha Backups folder (set it up once in App Settings).' : 'Your data lives only on this device. Save today\u2019s backup to Files / Drive or your Downloads folder.'),
@@ -135,7 +143,8 @@ function draw(host, d, reload, ctx) {
   const prefs = state.meta.settings.dashboard, hidden = new Set(prefs?.hidden || []);
   const order = [...(prefs?.order || []), ...DEFAULT_ORDER.filter((id) => !(prefs?.order || []).includes(id))].filter((id) => DEFAULT_ORDER.includes(id));
   const wide = new Set(['quick', 'reminders', 'todoReminders', 'recurring', 'backup', 'summary', 'breakdown']);
-  host.replaceChildren(h('div', { class: 'dash' }, ...order.filter((id) => !hidden.has(id) && sections[id]).map((id) => { const el = sections[id]; el.classList.add(wide.has(id) ? 'dash-wide' : 'dash-half'); return el; })));
+  const reviewEl = d.openingReview ? (() => { const el = openingReviewCard(d.openingReview, soft); el.classList.add('dash-wide'); return el; })() : null;
+  host.replaceChildren(h('div', { class: 'dash' }, ...[reviewEl].filter(Boolean), ...order.filter((id) => !hidden.has(id) && sections[id]).map((id) => { const el = sections[id]; el.classList.add(wide.has(id) ? 'dash-wide' : 'dash-half'); return el; })));
 }
 
 export const DEFAULT_ORDER = ['quick', 'reminders', 'todoReminders', 'recurring', 'notes', 'backup', 'summary', 'accounts', 'breakdown', 'spend', 'daily', 'budget', 'cards', 'todos', 'recent'];

@@ -18,7 +18,7 @@ export async function seedDemo(ctx) {
     const sub = (c, n) => s.subCategories.find((x) => x.categoryId === cat(c) && x.name === n).id;
     const pm = (n) => s.paymentMethods.find((p) => p.name === n).id;
     const thisMonth = D.firstOfMonth(today), start = D.addMonths(thisMonth, -3);
-    F.setOpeningBalance(d, 25_000_00, D.monthKey(start));
+    F.setOpeningMonth(d, D.monthKey(start)); d.opening.legacyPaise = 3_000_00;   // demo: 3,000 of old opening funds were never allocated to an account (shows the Unassigned flow)
 
     // three cards with different billing cycles (spec examples 1 and 2 plus a third)
     const hdfc = F.saveCard(store, d, null, { name: 'HDFC Millennia Credit Card', bank: 'HDFC Bank', last4: '4821', statementDay: 2, dueDay: 20, dueMonthOffset: 0, limitPaise: 150_000_00 }, today);
@@ -28,7 +28,7 @@ export async function seedDemo(ctx) {
     const cardPm = (id) => s.paymentMethods.find((p) => p.cardId === id).id;
     const [pHdfc, pAxis, pSbi] = [cardPm(hdfc), cardPm(axis), cardPm(sbi)];
     const [cash, upi, bank] = [pm('Cash'), pm('Google Pay'), pm('Personal Bank Account')];
-    // a second bank account, a debit card linked to it, a Tap & Pay channel, and per-account opening balances (allocations of the 25,000 opening balance)
+    // a second bank account, a debit card linked to it, a Tap & Pay channel, and independent per-account opening balances
     const savings = F.savePaymentMethod(store, d, null, { name: 'Savings Account', type: 'bank', bank: 'SBI', openingPaise: 5_000_00 });
     const debit = F.savePaymentMethod(store, d, null, { name: 'HDFC Debit Card', type: 'debit_card', bank: 'HDFC Bank', linkedAccountId: bank });
     const tap = F.savePaymentMethod(store, d, null, { name: 'Google Wallet Tap & Pay', type: 'tap_pay' });

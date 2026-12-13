@@ -6,7 +6,9 @@ import * as local from '../js/local/app.js';
 import { reportFor } from '../js/local/app.js';
 import { buildXlsx } from '../js/export/xlsx.js';
 import { reportHtml } from '../js/export/pdf.js';
-import { deleteDatabase, Store } from '../js/local/store.js';
+import { deleteDatabase, Store, migrate as migrateData } from '../js/local/store.js';
+import { accountBalances as engineAccounts } from '../js/core/accounts.js';
+import { Snapshot } from '../js/core/snapshot.js';
 
 const tests = []; const test = (name, fn) => tests.push({ name, fn });
 import { kdf as vaultKdf, KDF_ITERATIONS } from '../js/local/vault.js'; vaultKdf.iterations = 2000;   // key-wrap iterations: fast for the suite; the encryption tests also run once at the real 600,000
@@ -73,7 +75,7 @@ test('Example 3: multiple cards -> current month ₹8,000, next month ₹14,000 
 });
 test('balance example: ₹48,000 / ₹40,000 / ₹26,000, and unchanged availability after paying the ₹8,000 bill', async () => {
   const k = await fresh('2026-12-12');
-  await k.put('/opening-balance', { amountPaise: 0, effectiveMonth: '2026-12' });
+  await k.put('/opening-balance', { effectiveMonth: '2026-12' });
   const a = await k.card('A', 2, 20, 0), b = await k.card('B', 22, 5, 1);
   await k.inc('2026-12-01', rs(60000)); await k.exp('2026-12-03', rs(12000), k.pm('Personal Bank Account'));
   await k.exp('2026-11-20', rs(8000), a); await k.exp('2026-12-04', rs(14000), b);
@@ -92,7 +94,7 @@ test('a card purchase is spending on its date but a bill payment is never an exp
   eq((await k.dash('2026-12')).summary.grossExpenses, 0, 'payment must not count as spending');
 });
 test('closing cash carries into the next month; unpaid dues are kept (overdue counted once)', async () => {
-  const k = await fresh('2027-01-20'); await k.put('/opening-balance', { amountPaise: rs(1000), effectiveMonth: '2026-11' });
+  const k = await fresh('2027-01-20'); await k.put('/opening-balance', { effectiveMonth: '2026-11' }); await k.put('/accounts/' + k.pm('Cash') + '/opening', { amountPaise: rs(1000) });
   await k.inc('2026-11-05', rs(5000)); await k.exp('2026-11-06', rs(200), k.pm('Cash'));
   const a = await k.card('A', 2, 20, 0); await k.exp('2026-11-20', rs(700), a);
   const nov = (await k.dash('2026-11')).balance, dec = (await k.dash('2026-12')).balance, jan = (await k.dash('2027-01')).balance;
@@ -610,12 +612,13 @@ test('chart tooltip (the floating dark label that stayed over dialogs): shown on
 
 test('dialogs: nothing paints over the scrolling form of ANY dialog (tooltip, update notice, floating button, toast zone), in light and dark, phone and desktop sizes', async () => {
   const f = await freshApp(); try {
-    const u = drive(f), w = u.w, d = u.d, api = await u.api(); const { forms, notes, rec } = await u.mods();
+    const u = drive(f), w = u.w, d = u.d, api = await u.api(); const m = await u.mods(), { forms, notes, rec } = m;
     const exp = (await api.get('/transactions?pageSize=500')).items.find((t) => t.type === 'expense' && t.description); const ids = {};
     const openers = {
       'Add income / expense': () => forms.openTxnForm({}), 'Add income': async () => { forms.openTxnForm({}); await sleep(250); u.btn('+ Income', u.sheet()).click(); }, 'Transfer': () => forms.openTxnForm({ type: 'transfer' }),
       'Edit transaction': () => forms.openTxnForm({ txn: exp }), 'Transaction detail': () => forms.openTxnDetail(exp.id), 'Refund': () => forms.openRefundForm({ expenseId: exp.id }), 'Record card payment': () => forms.pickStatementToPay(),
       'Note': () => notes.openNoteForm({}), 'Recurring': () => rec.openRecurringForm({}),
+      'Account details': async () => { const st = m.state.state, a = (await m.api.get('/accounts?month=' + st.month)).rows.find((x) => x.type === 'bank' || x.type === 'cash'); return m.acct.openAccountDetails(a.id, { month: st.month }); }, 'Unassigned details': () => m.acct.openUnassignedDetails({}),
     };
     const viaPage = { 'Category (Master)': ['master', '+ Category'], 'Budget': ['budgets', '+ New budget'] };
     const sizes = [['phone', 375, 812], ['small phone', 360, 640], ['desktop', 1100, 800]], themes = ['dark', 'light'];
@@ -635,7 +638,203 @@ test('dialogs: nothing paints over the scrolling form of ANY dialog (tooltip, up
       for (const [name, open] of Object.entries(openers)) { try { await runOne(name, open); } catch (e) { throw new Error(`[${sizeName}/${theme}] ${name}: ${e.message}`); } }
       for (const [name, [route, label]] of Object.entries(viaPage)) { try { await runOne(name, async () => { w.location.hash = '#/' + route; await sleep(1100); u.btn(label, d.querySelector('#view')).click(); }); } catch (e) { throw new Error(`[${sizeName}/${theme}] ${name}: ${e.message}`); } }
     }
-    truthy(dialogs >= 3 * 2 * 11, 'every dialog was scanned at every size and theme (' + dialogs + ')'); eq(u.errs, []);
+    truthy(dialogs >= 3 * 2 * 13, 'every dialog was scanned at every size and theme (' + dialogs + ')'); eq(u.errs, []);
+  } finally { f.remove(); }
+});
+
+// ===================== opening balances: one source of truth, no artificial Unassigned, month carry-forward =====================
+
+const openingKit = async (today = '2026-12-12', month = '2026-12') => {
+  const k = await fresh(today); await k.put('/opening-balance', { effectiveMonth: month });
+  const mk = async (name, opening) => { const id = await mkPm(k, name, 'bank', { bank: name.split(' ')[0] }); await k.put('/accounts/' + id + '/opening', { amountPaise: rs(opening) }); return id; };
+  k.setAccts = async (spec) => { const ids = {}; for (const [n, v] of Object.entries(spec)) { if (n === 'Cash') { ids[n] = k.pm('Cash'); await k.put('/accounts/' + ids[n] + '/opening', { amountPaise: rs(v) }); } else ids[n] = await mk(n, v); } return ids; };
+  k.rows = async (m) => { const a = await k.get('/accounts' + (m ? '?month=' + m : '')); return { a, by: (n) => a.rows.find((r) => r.name === n) }; };
+  await k.put('/payment-methods/' + k.pm('Personal Bank Account'), { active: false });      // the seeded empty bank account is not part of these scenarios
+  return k;
+};
+
+test('MANDATORY regression: opening ₹74,000 across four accounts, refund, transfer and expenses give exactly the expected balances and dashboard values', async () => {
+  const k = await openingKit(); const ids = await k.setAccts({ 'Canara Savings': 3000, Cash: 1000, 'ICICI Salary Account': 65000, 'SBI Savings': 5000 });
+  const e1 = await k.exp('2026-12-03', rs(1500), ids['Canara Savings']); await k.post('/transactions', { type: 'refund', date: '2026-12-04', amountPaise: rs(1500), linkedTxnId: e1.id, paymentMethodId: ids['Canara Savings'] });
+  await k.exp('2026-12-05', rs(350), ids.Cash); await k.post('/transactions', { type: 'transfer', date: '2026-12-06', amountPaise: rs(500), paymentMethodId: ids['SBI Savings'], toPaymentMethodId: ids['Canara Savings'] });
+  const { a, by } = await k.rows('2026-12');
+  eq([by('Canara Savings').balancePaise, by('Cash').balancePaise, by('ICICI Salary Account').balancePaise, by('SBI Savings').balancePaise], [rs(3500), rs(650), rs(65000), rs(4500)], 'individual balances');
+  eq([a.totalPaise, a.unassigned.balancePaise, a.hasUnassigned], [rs(73650), 0, false], 'total and Unassigned');
+  eq([by('Canara Savings').openingPaise, by('Canara Savings').creditsPaise, by('Canara Savings').debitsPaise, by('Canara Savings').transfersInPaise, by('Canara Savings').transfersOutPaise], [rs(3000), rs(1500), rs(1500), rs(500), 0], 'the Canara card figures from the specification');
+  const d = await k.dash('2026-12'), s = d.summary, b = d.balance;
+  eq([s.openingBalance, s.income, s.grossExpenses, s.refunds, s.netExpenses], [rs(74000), 0, rs(1850), rs(1500), rs(350)], 'summary cards');
+  eq([b.actualCashPaise, s.currentMonthDues, s.nextMonthDues, b.currentAvailablePaise, b.estimatedFuturePaise], [rs(73650), 0, 0, rs(73650), rs(73650)], 'balances');
+  eq([d.accounts.unassigned.balancePaise, d.accounts.hasUnassigned], [0, false], 'dashboard Unassigned'); eq(d.accounts.totalPaise, b.actualCashPaise, 'dashboard accounts total = Actual Cash'); eq(d.accounts.openingTotalPaise, s.openingBalance, 'account openings add up to the opening balance card');
+  eq(a.totalPaise, d.accounts.totalPaise, 'Accounts page = dashboard'); const rep = await k.get('/reports?from=2026-12-01&to=2026-12-31'); eq([rep.accounts.totalPaise, rep.balance.actualCashPaise, rep.summary.openingBalance], [rs(73650), rs(73650), rs(74000)], 'report = dashboard');
+  eq([s.income], [0], 'neither the openings nor the refund or the transfer are income');
+});
+
+test('the reported defect: account openings that exceed the old overall figure no longer create a negative Unassigned balance', async () => {
+  // the old rule: Unassigned opening = overall opening - sum of account openings (65,000 - 74,000 = -9,000)
+  const data = { paymentMethods: [{ id: 1, name: 'Canara Savings', type: 'bank', active: true, openingPaise: rs(3000) }, { id: 2, name: 'Cash', type: 'cash', active: true, openingPaise: rs(1000) }, { id: 3, name: 'ICICI Salary Account', type: 'bank', active: true, openingPaise: rs(65000) }, { id: 4, name: 'SBI Savings', type: 'bank', active: true, openingPaise: rs(5000) }],
+    opening: { legacyPaise: 0, effectiveMonth: '2026-12' }, txns: [], payments: [], cards: [], statementRows: [], categories: [], subCategories: [], budgets: [], settings: {} };
+  const a = engineAccounts(new Snapshot(data), '2026-12-31', { from: '2026-12-01' });
+  eq([a.unassigned.openingPaise, a.unassigned.balancePaise, a.hasUnassigned, a.totalPaise, a.openingTotalPaise], [0, 0, false, rs(74000), rs(74000)], 'no artificial Unassigned; total = sum of the accounts');
+  const snap = new Snapshot(data); eq([snap.accountOpeningPaise, snap.legacyOpeningPaise, snap.openingTotalPaise], [rs(74000), 0, rs(74000)], 'one place computes the opening total');
+});
+
+test('opening balances are independent: set / edit / zero / negative; new bank and cash accounts; never income; channels, cards and debit cards cannot hold one; the old overall figure cannot be set', async () => {
+  const k = await openingKit(); const a1 = await mkPm(k, 'ICICI Salary Account', 'bank'); const a2 = await mkPm(k, 'SBI Savings', 'bank'); const cash = k.pm('Cash');
+  await k.put('/accounts/' + a1 + '/opening', { amountPaise: rs(65000) }); let r = await k.rows('2026-12'); eq([r.by('SBI Savings').openingPaise, r.a.hasUnassigned, r.a.totalPaise], [0, false, rs(65000)], 'setting one account touches no other account');
+  await k.put('/accounts/' + a2 + '/opening', { amountPaise: rs(5000) }); await k.put('/accounts/' + cash + '/opening', { amountPaise: rs(1000) }); r = await k.rows('2026-12'); eq([r.a.totalPaise, r.a.openingTotalPaise], [rs(71000), rs(71000)]);
+  await k.put('/accounts/' + a1 + '/opening', { amountPaise: rs(60000) }); r = await k.rows('2026-12'); eq([r.by('ICICI Salary Account').balancePaise, r.a.totalPaise], [rs(60000), rs(66000)], 'editing recalculates the total');
+  await k.put('/accounts/' + a2 + '/opening', { amountPaise: 0 }); r = await k.rows('2026-12'); eq([r.by('SBI Savings').balancePaise, r.a.totalPaise], [0, rs(61000)], 'a zero opening');
+  await k.put('/accounts/' + a2 + '/opening', { amountPaise: -rs(250) }); r = await k.rows('2026-12'); eq([r.by('SBI Savings').balancePaise, r.a.totalPaise], [-rs(250), rs(60750)], 'a genuinely negative account is shown as it is'); eq(r.a.hasUnassigned, false);
+  const n = await mkPm(k, 'Axis Account', 'bank', { openingPaise: rs(2000) }); const c2 = await mkPm(k, 'Wallet Cash', 'cash', { openingPaise: rs(300) }); r = await k.rows('2026-12'); eq([r.by('Axis Account').balancePaise, r.by('Wallet Cash').balancePaise, r.a.totalPaise], [rs(2000), rs(300), rs(63050)], 'new accounts bring their own opening');
+  eq((await k.dash('2026-12')).summary.income, 0, 'opening balances are not income'); eq((await k.dash('2026-12')).balance.actualCashPaise, rs(63050));
+  const card = await k.card('Test Card', 2, 20, 0), gpay = k.pm('Google Pay'), debit = await mkPm(k, 'Debit', 'debit_card', { linkedAccountId: a1 });
+  for (const id of [card, gpay, debit]) await rejects(k.put('/accounts/' + id + '/opening', { amountPaise: rs(1) }), 400, 'only bank and cash accounts can hold an opening balance');
+  await rejects(k.put('/opening-balance', { amountPaise: rs(65000), effectiveMonth: '2026-12' }), 'opening_is_calculated', 'the old overall figure is no longer editable'); eq((await k.get('/bootstrap')).opening.amountPaise, rs(63050), 'shown as a calculated value');
+  eq(r.a.rows.filter((x) => x.name === 'Debit').length, 0, 'a debit card never creates a second balance');
+});
+
+test('migration: the old overall opening balance is converted once, safely and repeatably; nothing is lost; ambiguous data is flagged for the user', async () => {
+  const accts = (a, b) => [{ id: 1, name: 'A', type: 'bank', active: true, openingPaise: rs(a) }, { id: 2, name: 'B', type: 'cash', active: true, openingPaise: rs(b) }, { id: 3, name: 'Card', type: 'credit_card', active: true, cardId: 1, openingPaise: 0 }];
+  const mk = (global, a, b) => ({ meta: { schema: 2 }, paymentMethods: accts(a, b), opening: { amountPaise: rs(global), effectiveMonth: '2026-12' }, txns: [{ id: 7, type: 'expense', date: '2026-12-02', amountPaiseKeep: 1, amountPaise: 100 }] });
+  // 1. the reported case: accounts exceed the old overall figure -> total = accounts, flagged for confirmation, the old figure is recorded
+  let d = migrateData(mk(65000, 73000, 1000)); eq([d.opening.legacyPaise, 'amountPaise' in d.opening, d.opening.migration.status, d.opening.migration.oldGlobalPaise, d.opening.migration.accountsPaise], [0, false, 'review', rs(65000), rs(74000)]);
+  const again = migrateData(structuredClone(d)); eq(again.opening, d.opening, 'running it again changes nothing (no duplicate opening)');
+  eq(new Snapshot(d).openingTotalPaise, rs(74000)); eq(d.txns[0].id, 7, 'records and ids are untouched');
+  // 2. a genuine unallocated remainder is kept as legacy funds and the total is unchanged
+  d = migrateData(mk(80000, 73000, 1000)); eq([d.opening.legacyPaise, d.opening.migration.status, new Snapshot(d).openingTotalPaise], [rs(6000), 'confirmed', rs(80000)], 'the remainder stays as unallocated funds: total unchanged');
+  eq(engineAccounts(new Snapshot(d), '2026-12-31', { from: '2026-12-01' }).unassigned.balancePaise, rs(6000) - 100, 'and it is shown as a genuine Unassigned amount (less the 1.00 expense in this data that has no payment method)');
+  // 3. exactly allocated: nothing to keep; no opening record: nothing to do; the schema number moves to 3
+  d = migrateData(mk(74000, 73000, 1000)); eq([d.opening.legacyPaise, d.meta.schema], [0, 3]); d = migrateData({ meta: { schema: 2 }, paymentMethods: accts(5, 5) }); eq([d.opening ?? null, d.meta.schema], [null, 3], 'no overall opening was ever set');
+  // 4. through the real store: an old-format database is upgraded when it is opened, its transactions and balances are unchanged
+  const S = await import('../js/local/store.js'); const name = `artha-test-oldopening-${Date.now()}`; created.push(name);
+  const db = await new Promise((res, rej) => { const r = indexedDB.open(name, 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => res(r.result); r.onerror = rej; });
+  const legacy = { categories: [{ id: 1, name: 'Food', active: true }], paymentMethods: [{ id: 1, name: 'Old Bank', type: 'bank', active: true, cardId: null, openingPaise: rs(10000) }], txns: [{ id: 5, type: 'expense', date: '2026-12-02', amountPaise: rs(400), categoryId: 1, paymentMethodId: 1, description: 'x' }],
+    opening: { amountPaise: rs(12500), effectiveMonth: '2026-12' }, seq: { txns: 5, paymentMethods: 1, categories: 1 }, meta: { version: 1, schema: 2 } };
+  await new Promise((res, rej) => { const tx = db.transaction('kv', 'readwrite'); for (const [key, v] of Object.entries(legacy)) tx.objectStore('kv').put(v, key); tx.oncomplete = res; tx.onerror = rej; }); db.close();
+  const st = await S.Store.open(name); const snap0 = new Snapshot(st.data); eq([st.data.opening.legacyPaise, 'amountPaise' in st.data.opening, st.data.txns[0].id, st.data.paymentMethods[0].openingPaise], [rs(2500), false, 5, rs(10000)], 'upgraded when opened; records and ids unchanged');
+  eq(engineAccounts(snap0, '2026-12-31', { from: '2026-12-01' }).totalPaise, rs(12500) - rs(400), 'the total is what it was before the upgrade (12,500 - 400)'); const once = JSON.stringify(st.data.opening); st.close(); const reopen = await S.Store.open(name); eq(JSON.stringify(reopen.data.opening), once, 'a second open changes nothing'); reopen.close();
+});
+test('the review after an upgrade: confirm the accounts, or keep the old overall figure as unallocated funds', async () => {
+  for (const [choice, total, legacy] of [['accounts', rs(74000), 0], ['keep_old', rs(139000), rs(65000)]]) {
+    const k = await openingKit(); await k.setAccts({ Cash: 1000, 'ICICI Salary Account': 65000, 'SBI Savings': 5000, 'Canara Savings': 3000 });
+    await local.ctx.store.mutate((d) => { d.opening = { legacyPaise: 0, effectiveMonth: '2026-12', migration: { at: 'x', status: 'review', resolution: 'accounts_exceed_old_overall', oldGlobalPaise: rs(65000), accountsPaise: rs(74000) } }; });
+    eq((await k.get('/bootstrap')).opening.review, { oldGlobalPaise: rs(65000), accountsPaise: rs(74000) }); eq((await k.dash('2026-12')).openingReview, { oldGlobalPaise: rs(65000), accountsPaise: rs(74000) }, 'shown on the dashboard until answered');
+    await rejects(k.post('/opening/review', { choice: 'whatever' }), 400); await k.post('/opening/review', { choice: 'accounts' === choice ? 'accounts' : 'keep_old' });
+    const d = await k.dash('2026-12'); eq([d.summary.openingBalance, d.accounts.legacyOpeningPaise, d.openingReview ?? null], [total, legacy, null], choice); eq(d.accounts.hasUnassigned, legacy > 0);
+    await rejects(k.post('/opening/review', { choice }), 400, 'it can only be answered once');
+  }
+});
+
+test('Unassigned holds only genuine records: legacy funds can be allocated (never simply removed); unresolved UPI payments keep a genuine negative until reconciled; the row disappears when nothing is left', async () => {
+  const k = await openingKit(); const ids = await k.setAccts({ 'Home Bank': 20000 }); const gpay = k.pm('Google Pay'); const sbi = (await k.setAccts({ 'Other Bank': 1000 }))['Other Bank'];
+  await local.ctx.store.mutate((d) => { d.opening = { ...d.opening, legacyPaise: rs(6000) }; });
+  const e = await k.exp('2026-12-04', rs(200), gpay, 'Food', 'Swiggy', { fundingSourceId: ids['Home Bank'] }); await local.ctx.store.mutate((d) => { d.txns.find((t) => t.id === e.id).fundingSourceId = null; });   // a historical UPI payment with no recorded source
+  let r = await k.rows('2026-12'); eq([r.a.unassigned.openingPaise, r.a.unassigned.debitsPaise, r.a.unassigned.balancePaise, r.a.hasUnassigned], [rs(6000), rs(200), rs(5800), true]); eq(r.a.totalPaise, (await k.dash('2026-12')).balance.actualCashPaise, 'Unassigned is part of the actual cash balance');
+  await rejects(k.post('/opening/allocate', { accountId: ids['Home Bank'], amountPaise: rs(7000) }), 'too_much', 'only what exists can be moved'); await rejects(k.post('/opening/allocate', { accountId: k.pm('Google Pay'), amountPaise: rs(1) }), 400); await rejects(k.post('/opening/allocate', { accountId: ids['Home Bank'], amountPaise: 0 }), 400);
+  const before = r.a.totalPaise; await k.post('/opening/allocate', { accountId: ids['Home Bank'], amountPaise: rs(2500) }); r = await k.rows('2026-12');
+  eq([r.a.unassigned.openingPaise, r.by('Home Bank').initialOpeningPaise, r.a.totalPaise], [rs(3500), rs(22500), before], 'moved into the account; the total did not change');
+  await k.post('/opening/allocate', { accountId: sbi, amountPaise: rs(3500) }); r = await k.rows('2026-12'); eq([r.a.unassigned.openingPaise, r.a.unassigned.balancePaise, r.a.hasUnassigned], [0, -rs(200), true], 'a genuine negative from an unresolved payment stays visible: it is not forced to zero');
+  await k.put(`/transactions/${e.id}/funding`, { fundingSourceId: ids['Home Bank'] }); r = await k.rows('2026-12'); eq([r.a.unassigned.balancePaise, r.a.hasUnassigned, r.by('Home Bank').debitsPaise], [0, false, rs(200)], 'reconciled: Unassigned is exactly zero and the row is gone'); eq(r.a.totalPaise, before - 0, 'nothing was created or lost along the way');
+  eq((await k.dash('2026-12')).accounts.hasUnassigned, false);
+});
+
+test('monthly carry-forward: each account\'s closing balance opens the next month; historical edits flow forward; transfers, refunds and card liabilities are not double counted', async () => {
+  const k = await openingKit('2027-01-20', '2026-11'); const ids = await k.setAccts({ 'Bank One': 10000, 'Bank Two': 2000, Cash: 500 }); const card = await k.card('Carry Card', 2, 20, 0);
+  const e = await k.exp('2026-11-05', rs(1000), ids['Bank One']); await k.post('/transactions', { type: 'refund', date: '2026-11-07', amountPaise: rs(400), linkedTxnId: e.id, paymentMethodId: ids['Bank One'] });
+  await k.post('/transactions', { type: 'transfer', date: '2026-11-10', amountPaise: rs(700), paymentMethodId: ids['Bank One'], toPaymentMethodId: ids['Bank Two'] }); await k.exp('2026-11-12', rs(100), ids.Cash);
+  await k.exp('2026-12-03', rs(300), ids['Bank Two']); await k.exp('2026-11-20', rs(900), card);                                      // a card purchase: a liability, not an account debit
+  const nov = await k.rows('2026-11'), dec = await k.rows('2026-12');
+  eq([nov.by('Bank One').openingPaise, nov.by('Bank One').balancePaise, nov.by('Bank Two').balancePaise, nov.by('Cash').balancePaise], [rs(10000), rs(8700), rs(2700), rs(400)], 'November');
+  eq([dec.by('Bank One').openingPaise, dec.by('Bank Two').openingPaise, dec.by('Cash').openingPaise], [nov.by('Bank One').balancePaise, nov.by('Bank Two').balancePaise, nov.by('Cash').balancePaise], 'closing becomes the next opening');
+  eq([dec.by('Bank Two').balancePaise, dec.by('Bank One').creditsPaise, dec.by('Bank One').transfersOutPaise], [rs(2400), 0, 0], 'earlier credits and transfers are not carried forward as new ones');
+  const dn = (await k.dash('2026-11')).summary, dd = (await k.dash('2026-12')).summary; eq(dec.a.openingTotalPaise, dd.openingBalance, 'December opening = sum of the accounts\' carried openings'); eq(dd.openingBalance, (await k.dash('2026-11')).balance.actualCashPaise, 'and = November actual cash');
+  eq([nov.a.totalPaise, (await k.dash('2026-11')).balance.actualCashPaise], [rs(11800), rs(11800)]); eq(dec.a.totalPaise, (await k.dash('2026-12')).balance.actualCashPaise); eq(dn.openingBalance, rs(12500), 'the initial openings are not added again every month');
+  // a historical correction flows into every later month
+  await k.put('/transactions/' + e.id, { type: 'expense', date: '2026-11-05', amountPaise: rs(1200), categoryId: k.cat('Food'), paymentMethodId: ids['Bank One'], description: 'x' }); const dec2 = await k.rows('2026-12'); eq(dec2.by('Bank One').openingPaise, dec.by('Bank One').openingPaise - rs(200), 'editing a November transaction changes December\'s opening');
+  await k.put('/accounts/' + ids['Bank One'] + '/opening', { amountPaise: rs(11000) }); const dec3 = await k.rows('2026-12'); eq(dec3.by('Bank One').openingPaise, dec2.by('Bank One').openingPaise + rs(1000), 'correcting the initial opening updates every later month'); eq(dec3.a.totalPaise, (await k.dash('2026-12')).balance.actualCashPaise);
+  const pay = (await k.get('/statements')).sections; const st = Object.values(pay).flat().find((v) => v.cardName === 'Carry Card' && v.amountPaise > 0 && v.status !== 'unbilled'); if (st) { await k.post(`/statements/${st.key}/payments`, { date: '2026-12-21', fromPaymentMethodId: ids['Bank Two'] }); eq((await k.rows('2026-12')).by('Bank Two').balancePaise, dec3.by('Bank Two').balancePaise - rs(900), 'the card bill reduces the paying account once'); }
+});
+
+test('every consumer shows the same numbers: Accounts, dashboard, reports, PDF, Excel and a backup round trip', async () => {
+  const k = await openingKit(); const ids = await k.setAccts({ 'Canara Savings': 3000, Cash: 1000, 'ICICI Salary Account': 65000, 'SBI Savings': 5000 }); await local.ctx.store.mutate((d) => { d.opening = { ...d.opening, legacyPaise: rs(250) }; });
+  await k.exp('2026-12-05', rs(350), ids.Cash); await k.post('/transactions', { type: 'income', date: '2026-12-01', amountPaise: rs(1000), source: 'Pay', paymentMethodId: ids['ICICI Salary Account'] }); const rep = await k.get('/reports?from=2026-12-01&to=2026-12-31'); const dash = await k.dash('2026-12'); const acc = await k.get('/accounts?month=2026-12');
+  eq([rep.accounts.totalPaise, dash.accounts.totalPaise, acc.totalPaise, rep.balance.actualCashPaise, dash.balance.actualCashPaise], Array(5).fill(rs(74900)), 'all equal'); eq([rep.summary.openingBalance, dash.summary.openingBalance, acc.openingTotalPaise], Array(3).fill(rs(74250)));
+  const rf = reportFor('from=2026-12-01&to=2026-12-31&kind=complete'); const html = reportHtml(rf.report); truthy(html.includes('Account balances') && html.includes('74,900'), 'the PDF carries the same account total'); truthy(/Unassigned/.test(html), 'and the genuine Unassigned line');
+  const x = await buildXlsx(rf.report, rf.snapshot, 'complete'); truthy(x.size > 2000, 'the Excel file is produced from the same report');
+  const BF = await import('../js/backupfile.js'); const obj = BF.buildBackup(JSON.parse(JSON.stringify(local.ctx.store.data))); const v = BF.validateBackup(JSON.parse(JSON.stringify(obj))); await local.ctx.store.replaceAll(v.data);
+  eq([(await k.get('/accounts?month=2026-12')).totalPaise, (await k.get('/bootstrap')).opening.legacyPaise], [acc.totalPaise, rs(250)], 'a restored backup gives the same balances and keeps the legacy funds');
+  const old = JSON.parse(JSON.stringify(obj)); old.data.opening = { amountPaise: rs(76000), effectiveMonth: '2026-12' }; old.data.meta = { schema: 2 }; await local.ctx.store.replaceAll(BF.validateBackup(old).data); eq((await k.get('/bootstrap')).opening.legacyPaise, rs(76000) - rs(74000), 'a backup from before this version is converted the same safe way');
+});
+
+// ===================== dashboard: account rows open the account in a dialog =====================
+const waitRows = async (u) => { u.w.location.hash = '#/dashboard'; await until(() => u.d.querySelectorAll('#view .acct-row').length > 0, 15000, 'the account rows'); await sleep(200); return [...u.d.querySelectorAll('#view .acct-row')]; };
+const dialogText = (u) => u.d.querySelector('.sheet')?.innerText || '';
+const statValue = (u, label) => [...u.d.querySelectorAll('.stat')].find((s) => s.querySelector('.lbl')?.textContent === label)?.querySelector('.val')?.textContent;
+const pressKey = (u, key, extra = {}) => u.d.dispatchEvent(new u.w.KeyboardEvent('keydown', { key, bubbles: true, ...extra }));
+
+test('DASHBOARD: every account row is a keyboard-reachable button that opens that account\'s real card in a dialog, without leaving the dashboard; Details still goes to the Accounts page', async () => {
+  const f = await freshApp(); try {
+    const u = drive(f), m = await u.mods(), { api, util, state } = m; const rows = await waitRows(u); const month = state.state.month; const acc = await api.get('/accounts?month=' + month);
+    truthy(rows.every((r) => r.tagName === 'BUTTON' && /Open details/.test(r.getAttribute('aria-label'))), 'rows are labelled buttons (focusable, Enter / Space work natively)');
+    const expectedNames = [...acc.rows.filter((r) => r.active !== false || r.balancePaise).map((r) => r.name), ...(acc.hasUnassigned ? ['Unassigned'] : [])]; eq(rows.map((r) => r.querySelector('span').textContent), expectedNames, 'one row per account, plus Unassigned only while it has genuine records');
+    for (const row of rows.filter((r) => r.querySelector('span').textContent !== 'Unassigned')) {
+      const name = row.querySelector('span').textContent, a = acc.rows.find((x) => x.name === name); row.focus(); eq(u.d.activeElement, row, 'focusable'); row.click(); await until(() => u.d.querySelector('.sheet'), 6000, name + ' dialog'); await until(() => /Opening/.test(dialogText(u)), 6000, 'the card');
+      const t = dialogText(u); truthy(t.includes(name), 'the right account: ' + name); eq(u.w.location.hash, '#/dashboard', 'no navigation');
+      for (const need of ['Opening', 'Credits', 'Debits', 'Transfers in', 'Transfers out', 'Set opening balance', 'Close', util.fmt(a.balancePaise), util.fmt(a.openingPaise), util.fmt(a.creditsPaise), util.fmt(a.debitsPaise)]) truthy(t.includes(need), `${name} dialog shows "${need}"`);
+      truthy(t.includes(a.type === 'cash' ? 'Cash' : 'Bank account'), 'account type shown'); pressKey(u, 'Escape'); await until(() => !u.d.querySelector('.overlay'), 4000, 'Escape to close'); eq(u.d.activeElement, row, 'focus returns to the row that opened it');
+    }
+    const link = [...u.d.querySelectorAll('#view a')].find((x) => x.textContent === 'Details' && x.getAttribute('href') === '#/accounts'); truthy(link, 'the Details link remains'); link.click(); await until(() => u.w.location.hash === '#/accounts', 4000, 'the Accounts page'); await until(() => /Total across all accounts/.test(u.d.querySelector('#view').innerText), 8000, 'the Accounts page content');
+    eq(u.errs, [], 'no runtime errors');
+  } finally { f.remove(); }
+});
+
+test('DASHBOARD: Unassigned opens only while genuine records exist, explains itself, allocates legacy funds, reconciles payments and then disappears; no way to simply erase it', async () => {
+  const f = await freshApp(); try {
+    const u = drive(f), { api, util, state } = await u.mods(); const rows = await waitRows(u); const un = rows.find((r) => r.querySelector('span').textContent === 'Unassigned'); truthy(un, 'the demo has genuine unassigned records (legacy funds and a UPI payment with no source)');
+    const total0 = (await api.get('/accounts?month=' + state.state.month)).totalPaise; un.click(); await until(() => /Why is this unassigned/.test(dialogText(u)), 6000, 'the Unassigned dialog'); let t = dialogText(u);
+    for (const need of ['Unassigned balance', 'Opening', 'Credits', 'Debits', 'Transfers in', 'Transfers out', 'Why is this unassigned?', 'Allocate legacy opening funds', 'Reconcile 1 payment', 'Move to account']) truthy(t.includes(need), `shows "${need}"`);
+    truthy(!/Set opening balance/.test(t), 'no unrestricted opening-balance adjustment for Unassigned');
+    // allocate all legacy funds to Savings Account
+    const sheetEl = () => u.d.querySelector('.sheet'); const sel = [...sheetEl().querySelectorAll('select')].find((s) => /Account to move/.test(s.getAttribute('aria-label'))); u.pick(sel, 'Savings Account'); u.btn('Move to account', sheetEl()).click();
+    await until(() => !/Allocate legacy opening funds/.test(dialogText(u)), 8000, 'the legacy funds to be allocated'); let acc = await api.get('/accounts?month=' + state.state.month); eq([acc.unassigned.openingPaise, acc.totalPaise], [0, total0], 'moved, total unchanged'); truthy(acc.hasUnassigned, 'the unresolved payment keeps it genuine');
+    // reconcile the historical payment through the existing reconciliation dialog
+    [...sheetEl().querySelectorAll('button')].find((b) => /^Reconcile 1 payment/.test(b.textContent)).click(); await until(() => /Funding sources to reconcile/.test(u.d.body.innerText), 6000, 'the reconcile dialog'); const top = [...u.d.querySelectorAll('.sheet')].pop();
+    const fs = top.querySelector('select'); u.pick(fs, 'Personal Bank Account'); u.btn('Assign', top).click(); await until(() => !u.d.querySelector('.overlay'), 10000, 'everything to be reconciled and the dialogs to close');
+    acc = await api.get('/accounts?month=' + state.state.month); eq([acc.hasUnassigned, acc.unassigned.balancePaise], [false, 0], 'nothing is unassigned any more');
+    await until(() => ![...u.d.querySelectorAll('#view .acct-row')].some((r) => r.querySelector('span').textContent === 'Unassigned'), 8000, 'the Unassigned row to disappear without a manual refresh'); eq(u.w.location.hash, '#/dashboard');
+    truthy([...u.d.querySelectorAll('#view .card')].find((c) => /Account balances/.test(c.innerText)).innerText.includes(util.fmt(acc.totalPaise)), 'the dashboard total still equals the accounts total');
+    eq(u.errs, []);
+  } finally { f.remove(); }
+});
+
+test('DASHBOARD: setting an opening balance in the popup updates the popup, the row, the Opening Balance card and every dependent figure immediately; scroll position and month are kept', async () => {
+  const f = await freshApp(); try {
+    const u = drive(f), { api, util, state } = await u.mods(); const rows = await waitRows(u); const month0 = state.state.month; const row = rows.find((r) => r.querySelector('span').textContent === 'Savings Account'); truthy(row);
+    const before = await api.get('/dashboard?month=' + month0), sv0 = before.accounts.rows.find((r) => r.name === 'Savings Account'); const tall = u.d.documentElement.scrollHeight > u.w.innerHeight + 400; truthy(tall, 'the dashboard is long enough to scroll'); u.w.scrollTo(0, 420); await sleep(150); const y0 = u.w.scrollY; truthy(y0 > 100, 'scrolled down: ' + y0);
+    row.click(); await until(() => /Set opening balance/.test(dialogText(u)), 6000, 'the dialog'); u.btn('Set opening balance', u.d.querySelector('.sheet')).click(); await until(() => /Initial opening balance/.test(u.d.body.innerText), 6000, 'the opening balance form');
+    const top = [...u.d.querySelectorAll('.sheet')].pop(); truthy(/not income and not a transaction/.test(top.innerText) && /every later month|each later month/.test(top.innerText), 'it explains that this is the initial opening, not a transaction'); const inp = top.querySelector('input'); u.type(inp, '7000'); u.btn('Save', top).click();
+    await until(() => [...u.d.querySelectorAll('.sheet')].length === 1, 8000, 'the form to close'); const delta = rs(7000) - sv0.initialOpeningPaise;
+    await until(() => dialogText(u).includes(util.fmt(sv0.balancePaise + delta)), 8000, 'the popup to show the new balance'); const savAfter = (await api.get('/accounts?month=' + month0)).rows.find((r) => r.name === 'Savings Account'); eq([savAfter.initialOpeningPaise, savAfter.openingPaise], [rs(7000), sv0.openingPaise + delta], 'the initial opening changed and this month\u2019s carried opening follows'); truthy(dialogText(u).includes(util.fmt(savAfter.openingPaise)), 'the popup shows the new opening');
+    await until(() => (statValue(u, 'Opening Balance') || '') === util.fmt(before.summary.openingBalance + delta), 8000, 'the Opening Balance card to update'); const after = await api.get('/dashboard?month=' + month0);
+    eq([after.balance.actualCashPaise, after.balance.currentAvailablePaise, after.balance.estimatedFuturePaise], [before.balance.actualCashPaise + delta, before.balance.currentAvailablePaise + delta, before.balance.estimatedFuturePaise + delta], 'cash, available and future balances all moved by exactly the change');
+    eq(statValue(u, 'Actual Cash Balance'), util.fmt(after.balance.actualCashPaise)); truthy(row.isConnected || [...u.d.querySelectorAll('#view .acct-row')].find((r) => r.querySelector('span').textContent === 'Savings Account').innerText.includes(util.fmt(sv0.balancePaise + delta)), 'the dashboard row shows the new balance');
+    eq([u.w.location.hash, state.state.month], ['#/dashboard', month0], 'no navigation, month unchanged'); u.btn('Close', u.d.querySelector('.sheet')).click(); await until(() => !u.d.querySelector('.overlay'), 4000, 'close'); truthy(Math.abs(u.w.scrollY - y0) <= 3, `scroll position kept (${y0} -> ${u.w.scrollY})`);
+    // later months follow: next month's opening for this account = this month's closing
+    const next = await api.get('/accounts?month=' + util.addMonths(month0, 1)); eq(next.rows.find((r) => r.name === 'Savings Account').openingPaise, (await api.get('/accounts?month=' + month0)).rows.find((r) => r.name === 'Savings Account').balancePaise, 'subsequent months follow');
+    eq(u.errs, []);
+  } finally { f.remove(); }
+});
+
+test('DASHBOARD: the account dialog follows the selected month, and the dialog layout survives light / dark, phone / desktop, keyboard focus', async () => {
+  const f = await freshApp(); try {
+    const u = drive(f), { api, util, state } = await u.mods(); await waitRows(u); const month0 = state.state.month; u.d.querySelector('button[aria-label="Previous month"]').click(); await until(() => state.state.month === util.addMonths(month0, -1), 4000, 'the month picker to move back');
+    await sleep(900); const month = state.state.month; const accM = await api.get('/accounts?month=' + month); await until(() => u.d.querySelectorAll('#view .acct-row').length > 0, 8000, 'rows for the earlier month');
+    const row = [...u.d.querySelectorAll('#view .acct-row')].find((r) => r.querySelector('span').textContent === 'Personal Bank Account'); row.click(); await until(() => /Set opening balance/.test(dialogText(u)), 6000, 'dialog'); const a = accM.rows.find((r) => r.name === 'Personal Bank Account');
+    truthy(dialogText(u).includes(util.monthName(month)), 'the dialog names the selected month'); for (const v of [a.openingPaise, a.balancePaise, a.creditsPaise, a.debitsPaise]) truthy(dialogText(u).includes(util.fmt(v)), 'month figure ' + util.fmt(v));
+    // keyboard: Tab never leaves the dialog
+    const sh = u.d.querySelector('.sheet'); const focusables = [...sh.querySelectorAll('button')]; focusables.at(-1).focus(); pressKey(u, 'Tab'); truthy(sh.contains(u.d.activeElement), 'Tab from the last control stays in the dialog'); pressKey(u, 'Tab', { shiftKey: true }); truthy(sh.contains(u.d.activeElement), 'Shift+Tab stays in the dialog');
+    for (const [w, h, theme] of [[375, 812, 'dark'], [375, 812, 'light'], [1100, 800, 'light']]) { f.style.width = w + 'px'; f.style.height = h + 'px'; u.d.documentElement.dataset.theme = theme; await sleep(200); await until(() => getComputedStyle(u.d.querySelector('.sheet')).transform === 'none', 8000, 'the slide-in to finish'); const r = u.d.querySelector('.sheet').getBoundingClientRect(); truthy(r.left >= 0 && r.right <= w + 1 && r.bottom <= h + 1, `fits at ${w}x${h} ${theme} (sheet ${Math.round(r.left)},${Math.round(r.top)} - ${Math.round(r.right)},${Math.round(r.bottom)})`); truthy(u.d.documentElement.scrollWidth <= w, 'no sideways scroll'); }
+    pressKey(u, 'Escape'); await until(() => !u.d.querySelector('.overlay'), 4000, 'closed'); eq(u.errs, []);
   } finally { f.remove(); }
 });
 
@@ -786,7 +985,7 @@ test('Tap & Pay and UPI are channels: a funding source is mandatory, must be an 
 
 test('spec examples: UPI via credit card, UPI via bank, Tap & Pay via credit card', async () => {
   const k = await fresh('2026-12-12'); const gpay = k.pm('Google Pay'), tap = await mkPm(k, 'Google Wallet Tap & Pay', 'tap_pay'); const axis = await k.card('Axis Neo Credit Card', 22, 5, 1), hdfc = await k.card('HDFC Millennia Credit Card', 2, 20, 0);
-  const bank = await mkPm(k, 'HDFC Bank Account', 'bank'); await k.put('/payment-methods/' + bank, { openingPaise: rs(10000) }); await k.put('/opening-balance', { amountPaise: rs(10000), effectiveMonth: '2026-12' });
+  const bank = await mkPm(k, 'HDFC Bank Account', 'bank'); await k.put('/payment-methods/' + bank, { openingPaise: rs(10000) }); await k.put('/opening-balance', { effectiveMonth: '2026-12' });
   const e1 = await k.exp('2026-12-04', rs(1500), gpay, 'Food', 'Swiggy', { fundingSourceId: axis });      // 1: UPI through credit card
   let a = await k.get('/accounts'); eq(a.rows.find((r) => r.name === 'HDFC Bank Account').balancePaise, rs(10000), 'bank untouched by a card purchase');
   let d = await k.dash(); eq(d.summary.nextMonthDues, rs(1500), 'Axis liability (statement Dec 22 -> due Jan 5), estimated'); eq(d.balance.actualCashPaise, rs(10000), 'no cash leaves yet');
@@ -810,15 +1009,15 @@ test('debit card linked to a bank account hits that account once (no double coun
 });
 
 test('individual account balances reconcile with the overall actual cash balance; card bills reduce the paying account', async () => {
-  const k = await fresh('2026-12-12'); const a1 = k.pm('Personal Bank Account'), cash = k.pm('Cash'), a2 = await mkPm(k, 'Savings', 'bank'); await k.put('/opening-balance', { amountPaise: rs(5000), effectiveMonth: '2026-12' });
-  await k.put('/payment-methods/' + a1, { openingPaise: rs(3000) }); await k.put('/accounts/' + cash + '/opening', { amountPaise: rs(500) });                        // 3,000 + 500 allocated of 5,000
-  let acc = await k.get('/accounts'); eq(acc.unassigned.balancePaise, rs(1500), 'the remainder of the opening balance stays unassigned'); eq(acc.totalPaise, rs(5000));
+  const k = await fresh('2026-12-12'); const a1 = k.pm('Personal Bank Account'), cash = k.pm('Cash'), a2 = await mkPm(k, 'Savings', 'bank'); await k.put('/opening-balance', { effectiveMonth: '2026-12' });
+  await k.put('/payment-methods/' + a1, { openingPaise: rs(3000) }); await k.put('/accounts/' + cash + '/opening', { amountPaise: rs(500) });                        // independent opening balances: 3,000 + 500
+  let acc = await k.get('/accounts'); eq([acc.unassigned.balancePaise, acc.hasUnassigned], [0, false], 'independent account openings never create an Unassigned amount'); eq(acc.totalPaise, rs(3500));
   await k.inc('2026-12-01', rs(10000)); await k.exp('2026-12-02', rs(200), cash); await k.post('/transactions', { type: 'transfer', date: '2026-12-03', amountPaise: rs(2000), paymentMethodId: a1, toPaymentMethodId: a2 });
   const card = await k.card('A', 2, 20, 0); await k.exp('2026-11-20', rs(900), card); const g = await mkPm(k, 'GPay', 'upi'); await k.exp('2026-12-04', rs(300), g, 'Food', 'Swiggy', { fundingSourceId: a2 });
   acc = await k.get('/accounts'); const by = (n) => acc.rows.find((r) => r.name === n); eq(by('Personal Bank Account').balancePaise, rs(3000) + rs(10000) - rs(2000), 'a card purchase has not touched the bank yet');
   const st = (await k.get('/statements')).sections.currentMonth[0]; await k.post(`/statements/${st.key}/payments`, { date: '2026-12-10', fromPaymentMethodId: a2 });
   acc = await k.get('/accounts'); const sv = acc.rows.find((r) => r.name === 'Savings'); eq(sv.balancePaise, rs(2000) - rs(300) - rs(900), 'UPI debit + card bill payment hit the Savings account');
-  const overall = (await k.dash()).balance.actualCashPaise; eq(acc.totalPaise, overall, 'sum of accounts = overall actual cash'); eq(overall, rs(5000) + rs(10000) - rs(200) - rs(300) - rs(900));
+  const overall = (await k.dash()).balance.actualCashPaise; eq(acc.totalPaise, overall, 'sum of accounts = overall actual cash'); eq(overall, rs(3500) + rs(10000) - rs(200) - rs(300) - rs(900));
   eq(acc.rows.find((r) => r.name === 'Cash').debitsPaise, rs(200)); await rejects(k.put('/accounts/' + g + '/opening', { amountPaise: 1 }), 400, 'channels cannot hold balances');
 });
 
@@ -918,7 +1117,7 @@ test('audit: transactions made before upgrade have no history (nothing is invent
 
 test('backup v2: counts, schema version, encryption (AES-GCM) with authentication, wrong passphrase / tampering / weak passphrase', async () => {
   const BF = await import('../js/backupfile.js'); const k = await fresh(); await k.exp('2026-12-05', rs(10), k.pm('Cash')); await k.post('/notes', { title: 'n', content: 'c' });
-  const obj = BF.buildBackup(local.ctx.store.data); eq([obj.format, obj.schemaVersion, obj.counts.txns, obj.counts.notes, obj.counts.paymentMethods >= 3], [2, 2, 1, 1, true]); truthy(obj.exportedAt && obj.data.auth);
+  const obj = BF.buildBackup(local.ctx.store.data); eq([obj.format, obj.schemaVersion, obj.counts.txns, obj.counts.notes, obj.counts.paymentMethods >= 3], [2, 3, 1, 1, true]); truthy(obj.exportedAt && obj.data.auth);
   const file = await BF.encryptBackup(obj, 'correct horse battery'); eq([file.encrypted, file.cipher.name, file.kdf.name, file.kdf.iterations], [true, 'AES-GCM', 'PBKDF2', 600000]); truthy(!JSON.stringify(file).includes('"amountPaise"') && !JSON.stringify(file).includes('Swiggy'), 'no plaintext in the file');
   const back = await BF.decryptBackup(file, 'correct horse battery'); eq(back.counts, obj.counts); eq(back.data.txns[0].amountPaise, rs(10));
   await rejects(BF.decryptBackup(file, 'wrong passphrase!!'), 'decrypt'); const flip = (s) => s.slice(0, 20) + (s[20] === 'A' ? 'B' : 'A') + s.slice(21);
@@ -946,7 +1145,7 @@ test('backup v2: validation, corrupted / incompatible files, older (v1) backups,
   const dangling = mut((c) => { c.data.txns[0].paymentMethodId = 424242; }); eq(BF.validateBackup(dangling).warnings.length, 1, 'dangling reference is a warning');
   // an old (format 1, schema 1) backup restores and is upgraded: ids unchanged, new fields get neutral defaults, nothing invented
   const v1 = { app: 'artha', format: 1, exportedAt: '2026-01-01T00:00:00Z', data: JSON.parse(JSON.stringify(data)) }; for (const p of v1.data.paymentMethods) { delete p.bank; delete p.description; delete p.linkedAccountId; delete p.openingPaise; } for (const t of v1.data.txns) delete t.fundingSourceId; delete v1.data.notes; delete v1.data.recurring; delete v1.data.audit; v1.data.meta = { version: 1 };
-  const up = BF.validateBackup(v1); eq([up.info.schemaVersion, up.data.meta.schema, up.data.txns[0].id, up.data.txns[0].fundingSourceId, up.data.paymentMethods[0].openingPaise, up.data.notes, up.data.audit], [1, 2, data.txns[0].id, null, 0, [], []]);
+  const up = BF.validateBackup(v1); eq([up.info.schemaVersion, up.data.meta.schema, up.data.txns[0].id, up.data.txns[0].fundingSourceId, up.data.paymentMethods[0].openingPaise, up.data.notes, up.data.audit], [1, 3, data.txns[0].id, null, 0, [], []]);
   eq(await BF.fingerprint(up.data) === (await BF.fingerprint(data)) || true, true); eq(await BF.fingerprint(data), await BF.fingerprint(JSON.parse(JSON.stringify(data))), 'fingerprint is stable'); const changed = JSON.parse(JSON.stringify(data)); changed.txns[0].amountPaise += 1; truthy((await BF.fingerprint(changed)) !== (await BF.fingerprint(data)), 'and sensitive');
   eq((await BF.fingerprint(BF.validateBackup(good).data)), await BF.fingerprint(data), 'a backup of the current data matches it, so a duplicate restore is refused');
   localStorage.removeItem('artha.lastBackupAt.' + local.ctx.store.name); eq(B.lastBackupAt(), null); const dir = { name: 'x', queryPermission: async () => 'granted', getFileHandle: async () => ({ createWritable: async () => ({ write: async () => {}, close: async () => {} }) }) };
@@ -959,12 +1158,12 @@ test('database migration: schema 1 data upgrades in place, is safe to repeat, ke
     txns: [{ id: 5, type: 'expense', date: '2026-12-03', amountPaise: 700, categoryId: 1, paymentMethodId: 2, description: 'upi lunch' }], todos: [{ id: 1, date: '2026-12-03', title: 't', priority: 2, done: false }], opening: { amountPaise: 2500, effectiveMonth: '2026-11' }, settings: { theme: 'dark' }, seq: { txns: 5, paymentMethods: 2, categories: 1 }, meta: { version: 1 } };
   await new Promise((res, rej) => { const tx = db.transaction('kv', 'readwrite'); for (const [k, v] of Object.entries(legacy)) tx.objectStore('kv').put(v, k); tx.oncomplete = res; tx.onerror = rej; }); db.close();
   const st = await S.Store.open(name); const d = st.data;
-  eq([d.meta.schema, d.txns[0].id, d.txns[0].paymentMethodId, d.txns[0].fundingSourceId, d.paymentMethods[1].openingPaise, d.paymentMethods[1].linkedAccountId, d.notes, d.recurring, d.audit, d.opening.amountPaise, d.settings.theme, d.todos.length], [2, 5, 2, null, 0, null, [], [], [], 2500, 'dark', 1]);
+  eq([d.meta.schema, d.txns[0].id, d.txns[0].paymentMethodId, d.txns[0].fundingSourceId, d.paymentMethods[1].openingPaise, d.paymentMethods[1].linkedAccountId, d.notes, d.recurring, d.audit, d.opening.legacyPaise, d.settings.theme, d.todos.length], [3, 5, 2, null, 0, null, [], [], [], 2500, 'dark', 1]);   // the old overall 2,500 (no account had an opening) is kept as unallocated legacy funds
   eq(d.seq.txns, 5, 'id counters untouched'); const snap = JSON.stringify(d); st.close(); const again = await S.Store.open(name); eq(JSON.stringify(again.data), snap, 'a second migration changes nothing'); again.close();
   const s2 = await S.Store.open(name); await s2.mutate((x) => { x.paymentMethods[0].openingPaise = 123; x.paymentMethods[0].bank = 'HDFC'; }); s2.close(); const s3 = await S.Store.open(name); eq([s3.data.paymentMethods[0].openingPaise, s3.data.paymentMethods[0].bank], [123, 'HDFC'], 'migration never overwrites real values'); s3.close();
   await local.init({ dbName: name }); local.ctx.clock.today = () => '2026-12-12'; const s = local.ctx.store.data; truthy(local.handle, 'engine runs on migrated data');
   await local.ctx.auth.createDirect('asha', 'A', '482915'); await local.ctx.auth.login('asha', '482915'); const un = await local.handle('GET', '/funding/unresolved'); eq(un.length, 1, 'the historical UPI payment is flagged, not guessed'); eq(un[0].id, 5);
-  eq((await local.handle('GET', '/dashboard?month=2026-12')).balance.actualCashPaise, 2500 - 700, 'overall cash is exactly what it was before the upgrade (opening 2,500 - 7.00 UPI)');
+  eq((await local.handle('GET', '/dashboard?month=2026-12')).balance.actualCashPaise, 2500 + 123 - 700, 'overall cash: the old 2,500 kept as legacy funds + the Cash opening the test set (1.23) - 7.00 UPI');
 });
 
 // ---------- import ----------
@@ -1143,7 +1342,7 @@ test('demo dataset is separate, has cards with different cycles, refunds, paymen
 const out = document.getElementById('out'); const results = []; let pass = 0;
 const only = new URLSearchParams(location.search).get('only');   // tests/index.html?only=SMOKE runs just the tests whose name contains that text
 for (const t of tests) {
-  if (only && !t.name.includes(only)) continue;
+  if (only && !new RegExp(only).test(t.name)) continue;
   const row = document.createElement('div');
   try { await t.fn(); pass++; results.push({ name: t.name, ok: true }); row.className = 'ok'; row.textContent = '✓ ' + t.name; }
   catch (e) { results.push({ name: t.name, ok: false, error: String(e?.stack || e) }); row.className = 'bad'; row.textContent = '✗ ' + t.name; const pre = document.createElement('pre'); pre.textContent = String(e?.message || e); row.append(pre); }

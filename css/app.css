@@ -225,3 +225,8 @@ input[type=time]{width:100%;padding:11px 12px;border-radius:12px;border:1px soli
    a form that is scrolling inside the dialog. Only short-lived toasts are above the dialog, at the very top edge, and they ignore pointer input. */
 :root{--z-nav:30;--z-fab:31;--z-tip:50;--z-notice:60;--z-modal:100;--z-toast:200}
 .bottomnav{z-index:var(--z-nav)}.chart-tip{position:fixed;z-index:var(--z-tip);pointer-events:none;background:#0f172a;color:#fff;padding:6px 10px;border-radius:9px;font-size:12.5px;max-width:240px;display:none}
+
+/* dashboard account rows are buttons that open the account in a dialog */
+.acct-row{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;padding:11px 6px;margin:0;background:none;border:0;border-bottom:1px solid var(--border);border-radius:8px;color:inherit;font:inherit;text-align:left;cursor:pointer;-webkit-tap-highlight-color:transparent}
+.acct-row:hover{background:var(--surface2)}.acct-row:active{background:var(--surface2);transform:scale(.995)}
+.acct-row:focus-visible{outline:2px solid var(--primary);outline-offset:-2px;background:var(--surface2)}

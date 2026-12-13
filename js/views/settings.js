@@ -7,7 +7,7 @@ import { lockNow } from '../app.js';
 import { ctx } from '../local/app.js';
 import { deleteDatabase } from '../local/store.js';
 import { exportBackup, restoreBackup, folderSupported, getFolder, chooseBackupFolder, clearFolder, backupNow, lastBackupAt, FILE_LATEST, exportEncryptedBackup, hasBackupPassphrase, setBackupPassphrase, clearBackupPassphrase } from '../backup.js';
-import { fdatetime } from '../util.js';
+import { fdatetime, fmt } from '../util.js';
 import { openAuditLog } from './audit.js';
 import { openEnableEncryption, openRegenerateRecovery } from './encryption.js';
 
@@ -38,7 +38,7 @@ export async function render(root) {
   drawBio();
 
   // opening balance
-  const ob = state.meta.opening, amt = h('input', { type: 'text', inputmode: 'decimal', value: rupeesStr(ob.amountPaise) }), eff = h('input', { type: 'month', value: ob.set ? ob.effectiveMonth : state.month });
+  const ob = state.meta.opening, eff = h('input', { type: 'month', value: ob.set ? ob.effectiveMonth : state.month });
 
   // thresholds
   const warn = h('input', { type: 'number', min: 1, max: 100, value: s.warnPercent }), soon = h('input', { type: 'number', min: 0, max: 30, value: s.dueSoonDays });
@@ -54,9 +54,10 @@ export async function render(root) {
       h('div', { class: 'small' }, ctx.auth.rec?.pinLength ? ('\u2705 Automatic PIN sign-in is on (' + ctx.auth.rec.pinLength + ' digits).') : '\u2139\uFE0F Automatic PIN sign-in is off until you sign in once with the \u2713 button (biometric unlock does not count)'), field('Lock after inactivity / when away for', timeout), h('div', { class: 'row wrap' }, h('button', { class: 'btn', onclick: lockNow }, '🔒 Lock now'), h('button', { class: 'btn', onclick: changePin }, 'Change PIN')),
       h('h3', null, 'Biometric unlock'), bioBox),
     encryptionSection(section),
-    section('Opening balance', h('div', { class: 'small muted' }, 'The cash you had at the start of the effective month. Each later month automatically starts from the previous month’s actual closing balance.'),
-      h('div', { class: 'form-grid' }, field('Amount (₹)', amt), field('Effective from', eff)),
-      h('button', { class: 'btn primary', onclick: async (e) => { const p = toPaise(amt.value.replace('-', '')); const neg = amt.value.trim().startsWith('-'); if (p == null || !eff.value) return toast('Enter a valid amount and month', 'err'); e.currentTarget.disabled = true; try { await put('/opening-balance', { amountPaise: neg ? -p : p, effectiveMonth: eff.value }); await loadMeta(); msg('Opening balance saved'); } catch (er) { fail(er); } e.currentTarget.disabled = false; } }, 'Save opening balance')),
+    section('Opening balance', h('div', { class: 'small muted' }, 'Your opening balance is calculated: it is the total of the opening balances of your bank and cash accounts (plus any legacy funds not yet allocated to an account). Change an account’s opening balance on the Accounts page; every later month then starts from the previous month’s closing balance automatically.'),
+      h('div', { class: 'form-grid' }, field('Total opening balance (calculated)', h('input', { type: 'text', value: fmt(ob.amountPaise), readonly: true, 'aria-readonly': 'true' })), field('Effective from', eff)),
+      ob.legacyPaise ? h('div', { class: 'small muted' }, fmt(ob.legacyPaise) + ' of this is legacy opening funds not yet allocated to an account (see Unassigned on the Accounts page).') : null,
+      h('div', { class: 'row wrap' }, h('button', { class: 'btn primary', onclick: async (e) => { if (!eff.value) return toast('Choose the month the opening balances apply from', 'err'); e.currentTarget.disabled = true; try { await put('/opening-balance', { effectiveMonth: eff.value }); await loadMeta(); toast('Opening month saved', 'ok'); } catch (er) { fail(er); } e.currentTarget.disabled = false; } }, 'Save month'), h('a', { class: 'btn ghost', href: '#/accounts' }, 'Account opening balances')),),
     section('Budgets & payments',
       h('div', { class: 'form-grid' }, field('Budget warning at (% used)', warn), field('“Due soon” window (days)', soon)),
       h('button', { class: 'btn', onclick: async () => { try { await put('/settings', { warnPercent: +warn.value, dueSoonDays: +soon.value }); await loadMeta(); msg('Saved'); } catch (er) { fail(er); } } }, 'Save')),

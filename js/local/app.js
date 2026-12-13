@@ -128,7 +128,7 @@ route('DELETE', '/auth/webauthn/:id', async ({ params }) => { await ctx.auth.rem
 route('GET', '/bootstrap', () => {
   const d = ctx.store.data, s = snapshot(), st = d.settings;
   return { today: today(), user: ctx.auth.user(), categories: s.categories, subCategories: s.subCategories, paymentMethods: s.paymentMethods, cards: s.cards,
-    opening: { amountPaise: s.opening.amountPaise, effectiveMonth: s.opening.effectiveMonth, set: !!d.opening },
+    opening: { amountPaise: s.openingTotalPaise, legacyPaise: s.legacyOpeningPaise, effectiveMonth: s.opening.effectiveMonth, set: !!d.opening, review: openingReview(d) },   // amountPaise is CALCULATED (accounts + legacy funds), never stored
     settings: { warnPercent: s.settings.warnPercent, dueSoonDays: s.settings.dueSoonDays, theme: st.theme ?? 'system', lockTimeoutSeconds: st.lockTimeoutSeconds ?? DEFAULT_TIMEOUT,
       lockTimeoutChoices: TIMEOUT_CHOICES, currency: 'INR', timezone: 'Asia/Kolkata', dashboard: st.dashboard ?? null } };
 });
@@ -152,7 +152,13 @@ route('PUT', '/settings', async ({ body }) => {
     if (body.dashboard !== undefined) F.saveDashboardPrefs(d, body.dashboard);      // layout only: never touches a calculation
   }); return { ok: true };
 });
-route('PUT', '/opening-balance', async ({ body }) => { await mutate((d) => F.setOpeningBalance(d, body.amountPaise ?? 0, body.effectiveMonth ?? '')); return { ok: true }; });
+const openingReview = (d) => { const m = d.opening?.migration; return m && m.status === 'review' ? { oldGlobalPaise: m.oldGlobalPaise, accountsPaise: m.accountsPaise } : null; };
+route('PUT', '/opening-balance', async ({ body }) => {
+  if (body.amountPaise !== undefined) throw bad('The opening balance is now the total of your accounts\u2019 opening balances. Set each account\u2019s opening balance on the Accounts page.', 'opening_is_calculated');
+  await mutate((d) => F.setOpeningMonth(d, body.effectiveMonth ?? '')); return { ok: true };
+});
+route('POST', '/opening/allocate', async ({ body }) => { await mutate((d) => F.allocateLegacyOpening(d, +body.accountId, body.amountPaise)); return { ok: true }; });
+route('POST', '/opening/review', async ({ body }) => { await mutate((d) => F.resolveOpeningReview(d, body.choice)); return { ok: true }; });
 
 // transactions
 route('GET', '/transactions', ({ q }) => {
@@ -214,7 +220,12 @@ route('GET', '/audit', ({ q }) => {
 });
 
 // accounts (bank + cash balances, by actual funding source) and funding reconciliation
-route('GET', '/accounts', ({ q }) => { const t = today(); const asOf = D.isDate(q.get('asOf')) ? q.get('asOf') : t; return accountBalances(snapshot(), asOf); });
+// month=YYYY-MM: that calendar month (Opening = carried forward from the month before, balance as at month end). asOf=...: cumulative up to that day.
+route('GET', '/accounts', ({ q }) => {
+  const m = q.get('month');
+  if (m && D.isMonth(m)) { const first = D.parseMonth(m); return accountBalances(snapshot(), D.endOfMonth(first), { from: first }); }
+  const t = today(); const asOf = D.isDate(q.get('asOf')) ? q.get('asOf') : t; return accountBalances(snapshot(), asOf);
+});
 route('PUT', '/accounts/:id/opening', async ({ params, body }) => { await mutate((d) => F.setAccountOpening(d, idp(params), body.amountPaise ?? 0)); return { ok: true }; });
 route('GET', '/funding/unresolved', () => { const s = snapshot(), { map } = statementIndex(s, today()), refunds = refundsByOrig(s); return s.txns.filter((t) => t.type === TX.expense && s.isUnresolvedChannel(t)).map((t) => toDto(s, t, map, refunds)); });
 route('PUT', '/transactions/:id/funding', async ({ params, body }) => { await mutate((d) => F.setFundingSource(ctx.store, d, idp(params), body.fundingSourceId)); return { ok: true }; });
@@ -309,7 +320,7 @@ route('GET', '/dashboard', ({ q }) => {
   return { month, today: t, summary: rep.summary, balance: rep.balance, categories: rep.categories, subCategories: rep.subCategories, trend: rep.trend, methods: rep.methods, upcoming,
     overdueCount: stmts.filter((v) => v.status === 'overdue').length, reminders: buildReminders(s, ctx.store.data.todos, t),
     pinnedNotes: sortBy(ctx.store.data.notes.filter((n) => n.pinned), [(n) => n.updatedAt, 'desc']).map(noteOut), recurringDue: dueTemplates(ctx.store.data.recurring, t, s.settings.dueSoonDays).map((x) => recurOut(x.template, t)).map((r, i) => ({ ...r, level: r.overdue ? 'overdue' : 'soon' })),
-    accounts: accountBalances(s, D.endOfMonth(first)), budgets: rep.budgets, todosToday: pending, recent: recent.map((x) => toDto(s, x, map, refunds)) };
+    accounts: accountBalances(s, D.endOfMonth(first), { from: first }), openingReview: openingReview(ctx.store.data), budgets: rep.budgets, todosToday: pending, recent: recent.map((x) => toDto(s, x, map, refunds)) };
 });
 route('GET', '/reports', ({ q }) => { const p = reportParams(q, today()); return buildReport(snapshot(), p.from, p.to, p.filter, today(), p.gran); });
 

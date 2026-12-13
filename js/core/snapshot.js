@@ -7,13 +7,18 @@ export const CHANNEL_TYPES = ['upi', 'tap_pay'];
 export const FUNDING_TYPES = ['bank', 'debit_card', 'credit_card'];
 export const TX = { income: 'income', expense: 'expense', refund: 'refund', transfer: 'transfer' };
 export const ST = { unbilled: 'unbilled', upcoming: 'upcoming', due: 'due', paid: 'paid', overdue: 'overdue' };
-export const NO_OPENING = { amountPaise: 0, effectiveMonth: '0001-01' };
+export const NO_OPENING = { legacyPaise: 0, effectiveMonth: '0001-01' };
 
 export class Snapshot {
   constructor(d) {
     this.categories = d.categories || []; this.subCategories = d.subCategories || []; this.paymentMethods = d.paymentMethods || [];
     this.cards = d.cards || []; this.txns = d.txns || []; this.statementRows = d.statementRows || []; this.payments = d.payments || [];
     this.budgets = d.budgets || []; this.opening = d.opening || NO_OPENING;
+    // The opening balance has ONE source of truth: what each bank / cash account started with, plus genuine legacy funds that were never allocated to an account.
+    // (The old single 'overall opening balance' is no longer stored or edited; it is always this sum.)
+    this.legacyOpeningPaise = this.opening.legacyPaise || 0;
+    this.accountOpeningPaise = this.paymentMethods.reduce((a, p) => a + ((p.type === PM.bank || p.type === PM.cash) ? (p.openingPaise || 0) : 0), 0);
+    this.openingTotalPaise = this.accountOpeningPaise + this.legacyOpeningPaise;
     this.settings = { dueSoonDays: d.settings?.dueSoonDays ?? 7, warnPercent: d.settings?.warnPercent ?? 80 };
     const by = (a) => new Map(a.map((x) => [x.id, x]));
     this.txById = by(this.txns); this.pmById = by(this.paymentMethods); this.catById = by(this.categories);

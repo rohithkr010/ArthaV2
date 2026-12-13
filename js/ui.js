@@ -19,9 +19,18 @@ export function sheet(title, build, { wide = false } = {}) {
   const prevFocus = document.activeElement;
   const overlay = h('div', { class: 'overlay', role: 'dialog', 'aria-modal': 'true', 'aria-label': title });
   const close = () => { overlay.remove(); document.removeEventListener('keydown', onKey); prevFocus?.focus?.(); };
-  const onKey = (e) => { if (e.key === 'Escape') close(); };
+  const onKey = (e) => {
+    if (e.key === 'Escape') { if ([...document.querySelectorAll('.overlay')].pop() === overlay) close(); return; }
+    // keep keyboard focus inside the topmost dialog
+    if (e.key === 'Tab' && [...document.querySelectorAll('.overlay')].pop() === overlay) {
+      const f = [...overlay.querySelectorAll('button, [href], input:not([type=hidden]), select, textarea, [tabindex]:not([tabindex="-1"])')].filter((el) => !el.disabled && el.offsetParent !== null);
+      if (!f.length) { e.preventDefault(); return; }
+      const first = f[0], last = f[f.length - 1], at = document.activeElement;
+      if (!overlay.contains(at)) { e.preventDefault(); first.focus(); } else if (e.shiftKey && at === first) { e.preventDefault(); last.focus(); } else if (!e.shiftKey && at === last) { e.preventDefault(); first.focus(); }
+    }
+  };
   const body = h('div', { class: 'stack sheet-body' });
-  const box = h('div', { class: 'sheet', style: wide ? { maxWidth: '760px' } : null },
+  const box = h('div', { class: 'sheet', role: 'document', style: wide ? { maxWidth: '760px' } : null },
     h('div', { class: 'grab' }),
     h('header', null, h('h2', null, title), h('button', { class: 'btn ghost sm', 'aria-label': 'Close', onclick: close }, '✕')), body);
   overlay.append(box);
@@ -30,7 +39,8 @@ export function sheet(title, build, { wide = false } = {}) {
   window.dispatchEvent(new Event('artha-modal-open'));   // floating chart labels, if any, are dismissed before the dialog appears
   document.body.append(overlay);
   body.append(build(close, body));
-  setTimeout(() => overlay.querySelector('input:not([type=hidden]),select,textarea,button.primary')?.focus?.({ preventScroll: true }), 50);
+  box.setAttribute('tabindex', '-1');   // a dialog without a field still receives focus, so keyboard and screen-reader users land inside it
+  setTimeout(() => (overlay.querySelector('input:not([type=hidden]),select,textarea,button.primary') || box).focus?.({ preventScroll: true }), 50);
   return { close, body };
 }
 

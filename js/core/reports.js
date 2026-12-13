@@ -154,6 +154,6 @@ export function buildReport(s, from, to, filter = NO_FILTER, today, granularity 
   if (filter.paymentType) ft.push('Payment type: ' + filter.paymentType);
   if (filter.cardId != null) ft.push('Credit card: ' + (s.cardById.get(filter.cardId)?.name ?? '?'));
 
-  return { from, to, generatedOn: today, filter, filterText: ft.length ? ft.join('; ') : 'None', granularity, summary, balance: bal, categories: cats, subCategories: subs, methods, fundingSources, accounts: accountBalances(s, to > today ? today : to),
+  return { from, to, generatedOn: today, filter, filterText: ft.length ? ft.join('; ') : 'None', granularity, summary, balance: bal, categories: cats, subCategories: subs, methods, fundingSources, accounts: accountBalances(s, to > today ? today : to, { from }),
     transactions: txRows, incomes, refunds: refundRows, cardPayments: payRows, statements: relevant, budgets: budgetLines(s, month), cashFlow: cash, trend };
 }
