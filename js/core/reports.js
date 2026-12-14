@@ -51,7 +51,7 @@ export function buildReport(s, from, to, filter = NO_FILTER, today, granularity 
   // BUDGET CUTOFF. A budget is a monthly figure, so a short report (a day, a week, a custom range up to a month) measures it MONTH-TO-DATE as of the report's last day:
   // spending after that day is excluded, and spending earlier in the month counts too (not only the report's own days). A week that crosses a month gets one period per
   // month (budgetPeriods). Longer ranges and whole months are unchanged (the whole month of the last day). Live budgets and the dashboard are never affected.
-  const shortRange = D.diffDays(to, from) <= 30, budgetCutoff = shortRange && to < monthTo ? to : monthTo;
+  const shortRange = D.diffDays(to, from) <= 30, budgetCutoff = to;
   const monthSpend = allSpend.filter((e) => e.date >= monthFrom && e.date <= budgetCutoff);
   const overallActual = budgetMonth == null ? null : sumBy(monthSpend, (e) => (e.isRefund ? -e.amountPaise : e.amountPaise));
 
