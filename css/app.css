@@ -279,3 +279,10 @@ input[type=time]{width:100%;padding:11px 12px;border-radius:12px;border:1px soli
 .bell-body{overflow-y:auto;overscroll-behavior:contain;padding:4px 10px 12px;-webkit-overflow-scrolling:touch}
 .bell-sec{font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;padding:10px 2px 2px}
 .bell-body .item .s{white-space:normal}
+
+/* ---- v17: note popup copy ---- */
+.note-view .sheet,.note-view .sheet *{-webkit-user-select:none;user-select:none}
+.note-view .note-text,.note-view .note-text *{-webkit-user-select:text;user-select:text;-webkit-touch-callout:default}
+.note-text{white-space:pre-wrap;overflow-wrap:anywhere;padding:12px;border:1px solid var(--border);border-radius:12px;background:var(--surface2);outline:none;max-height:50vh;overflow:auto}
+.note-text:focus-visible{outline:2px solid var(--primary)}
+.note-title{font-weight:700;margin-bottom:8px}

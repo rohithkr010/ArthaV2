@@ -6,12 +6,14 @@ import { balances, budgetLines } from '../core/ledger.js';
 import { buildReport } from '../core/reports.js';
 import { accountBalances } from '../core/accounts.js';
 import { monthDetails } from '../core/dashdetail.js';
+import { startingBalances } from '../core/planner.js';
+import { previewSplit, PRESETS } from '../core/budgetsplit.js';
 import { NO_FILTER } from '../core/ledger.js';
 import { ApiException, fail, bad } from '../core/errors.js';
 import { sumBy, sortBy } from '../core/util.js';
 import { Store } from './store.js';
 import * as Money from '../core/money.js';
-import { dueTemplates, nextDateOf, FREQUENCIES } from '../core/recurring.js';
+import { dueTemplates, nextDateOf, FREQUENCIES, seriesStatus, recurringInfo } from '../core/recurring.js';
 import { Auth, TIMEOUT_CHOICES, DEFAULT_TIMEOUT, newRecoveryCode } from './auth.js';
 import * as F from './finance.js';
 
@@ -48,7 +50,7 @@ function toDto(s, t, map, refunds) {
     subCategoryId: origin.subCategoryId ?? null, subCategory: s.subName(origin.subCategoryId), paymentMethodId: t.paymentMethodId ?? null, paymentMethod: s.pmName(t.paymentMethodId),
     toPaymentMethodId: t.toPaymentMethodId ?? null, toPaymentMethod: s.pmName(t.toPaymentMethodId), cardId: cardId ?? null, cardName: cardId != null ? s.cardById.get(cardId)?.name ?? null : null,
     source: t.source ?? null, description: t.description, notes: t.notes ?? null, linkedTxnId: t.linkedTxnId ?? null, billDueDate: t.billDueDate ?? null, fundingSourceId: t.fundingSourceId ?? null, fundingId: fid, fundingSource: s.pmName(fid), paymentChannel: s.pmName(t.paymentMethodId),
-    fundingUnresolved: t.type === TX.expense && s.isUnresolvedChannel(t), recurringKey: t.recurringKey ?? null,
+    fundingUnresolved: t.type === TX.expense && s.isUnresolvedChannel(t), recurringKey: t.recurringKey ?? null, recurring: recurringInfo(s.recurring, t),
     refundedPaise: t.type === TX.expense ? sumBy(refunds.get(t.id) ?? [], (r) => r.amountPaise) : 0, status: sv?.status ?? null, statementDate: sv?.statementDate ?? null, dueDate: sv?.dueDate ?? null,
   };
 }
@@ -131,7 +133,7 @@ route('GET', '/bootstrap', () => {
   return { today: today(), user: ctx.auth.user(), categories: s.categories, subCategories: s.subCategories, paymentMethods: s.paymentMethods, cards: s.cards,
     opening: { amountPaise: s.openingTotalPaise, legacyPaise: s.legacyOpeningPaise, effectiveMonth: s.opening.effectiveMonth, set: !!d.opening, review: openingReview(d) },   // amountPaise is CALCULATED (accounts + legacy funds), never stored
     settings: { warnPercent: s.settings.warnPercent, dueSoonDays: s.settings.dueSoonDays, theme: st.theme ?? 'system', lockTimeoutSeconds: st.lockTimeoutSeconds ?? DEFAULT_TIMEOUT,
-      lockTimeoutChoices: TIMEOUT_CHOICES, currency: 'INR', timezone: 'Asia/Kolkata', dashboard: st.dashboard ?? null } };
+      lockTimeoutChoices: TIMEOUT_CHOICES, currency: 'INR', timezone: 'Asia/Kolkata', dashboard: st.dashboard ?? null, notifications: { recurringComplete: st.notifications?.recurringComplete !== false } } };
 });
 
 // master data
@@ -151,6 +153,7 @@ route('PUT', '/settings', async ({ body }) => {
     if (body.dueSoonDays != null) { if (!(body.dueSoonDays >= 0 && body.dueSoonDays <= 30)) throw bad("'Due soon' window must be 0-30 days."); d.settings.dueSoonDays = body.dueSoonDays; }
     if (body.theme != null) { if (!['light', 'dark', 'system'].includes(body.theme)) throw bad('Unknown theme.'); d.settings.theme = body.theme; }
     if (body.dashboard !== undefined) F.saveDashboardPrefs(d, body.dashboard);      // layout only: never touches a calculation
+    if (body.notifications && typeof body.notifications === 'object') d.settings.notifications = { recurringComplete: body.notifications.recurringComplete !== false };
   }); return { ok: true };
 });
 const openingReview = (d) => { const m = d.opening?.migration; return m && m.status === 'review' ? { oldGlobalPaise: m.oldGlobalPaise, accountsPaise: m.accountsPaise } : null; };
@@ -275,6 +278,9 @@ route('GET', '/budgets', ({ q }) => {
 });
 route('PUT', '/budgets', async ({ body }) => ({ id: await mutate((d) => F.saveBudget(ctx.store, d, body)) }));
 route('DELETE', '/budgets/:id', async ({ params }) => { await mutate((d) => F.deleteBudget(d, idp(params))); return { ok: true }; });
+route('GET', '/budgets/split/presets', () => PRESETS);
+route('POST', '/budgets/split/preview', ({ body }) => previewSplit(snapshot(), String(body.month ?? ''), today(), body));
+route('POST', '/budgets/split/apply', async ({ body }) => mutate((d) => F.applyBudgetSplit(ctx.store, d, body, today())));
 route('POST', '/budgets/copy', async ({ body }) => ({ copied: await mutate((d) => F.copyBudgets(ctx.store, d, body.fromMonth ?? '', body.toMonth ?? '')) }));
 
 // to-do (independent of financial calculations)
@@ -301,13 +307,13 @@ route('PUT', '/notes/:id/pin', async ({ params, body }) => { await mutate((d) =>
 route('DELETE', '/notes/:id', async ({ params }) => { await mutate((d) => F.deleteNote(d, idp(params))); return { ok: true }; });
 
 // recurring transactions (templates; nothing is recorded unless the user says so)
-const recurOut = (r, t) => ({ ...r, nextDate: nextDateOf(r), overdue: !!nextDateOf(r) && nextDateOf(r) < t });
+const recurOut = (r, t) => ({ ...r, nextDate: nextDateOf(r), overdue: !!nextDateOf(r) && nextDateOf(r) < t, series: seriesStatus(r, ctx.store.data.txns) });   // series: paid / pending / total per installment
 route('GET', '/recurring', () => sortBy(ctx.store.data.recurring, (r) => (r.active ? 0 : 1), (r) => nextDateOf(r) || '9999-12-31').map((r) => recurOut(r, today())));
 route('POST', '/recurring', async ({ body }) => ({ id: await mutate((d) => F.saveRecurring(ctx.store, d, null, body)) }));
 route('PUT', '/recurring/:id', async ({ params, body }) => ({ id: await mutate((d) => F.saveRecurring(ctx.store, d, idp(params), body)) }));
 route('DELETE', '/recurring/:id', async ({ params }) => { await mutate((d) => F.deleteRecurring(d, idp(params))); return { ok: true }; });
 route('POST', '/recurring/:id/record', async ({ params, body }) => mutate((d) => F.recordRecurring(ctx.store, d, idp(params), body)));
-route('POST', '/recurring/:id/skip', async ({ params }) => { await mutate((d) => F.skipRecurring(d, idp(params))); return { ok: true }; });
+route('POST', '/recurring/:id/skip', async ({ params, body }) => { await mutate((d) => F.skipRecurring(d, idp(params), body)); return { ok: true }; });
 
 // dashboard & reports
 route('GET', '/dashboard', ({ q }) => {
@@ -323,6 +329,17 @@ route('GET', '/dashboard', ({ q }) => {
     pinnedNotes: sortBy(ctx.store.data.notes.filter((n) => n.pinned), [(n) => n.updatedAt, 'desc']).map(noteOut), recurringDue: dueTemplates(ctx.store.data.recurring, t, s.settings.dueSoonDays).map((x) => recurOut(x.template, t)).map((r, i) => ({ ...r, level: r.overdue ? 'overdue' : 'soon' })),
     accounts: accountBalances(s, D.endOfMonth(first), { from: first }), openingReview: openingReview(ctx.store.data), budgets: rep.budgets, todosToday: pending, recent: recent.map((x) => toDto(s, x, map, refunds)) };
 });
+// ---- what-if planner: drafts only; nothing here touches transactions, balances, budgets, dues or reports ----
+const nowIso = () => new Date(ctx.clock.now()).toISOString();
+route('GET', '/planner/starting', () => { const b = startingBalances(snapshot(), today()); return { ...b, asOf: nowIso() }; });
+route('GET', '/plans', () => sortBy(ctx.store.data.plans, [(p) => p.updatedAt, 'desc']).map((p) => { const o = F.planOut(p); return { ...o, items: undefined, itemCount: p.items.length }; }));
+route('GET', '/plans/:id', ({ params }) => F.planDraft(ctx.store.data, idp(params)));
+route('POST', '/plans', async ({ body }) => ({ id: await mutate((d) => F.createPlan(ctx.store, d, body, today(), nowIso())) }));
+route('PUT', '/plans/:id', async ({ params, body }) => { await mutate((d) => F.renamePlan(d, idp(params), body, nowIso())); return { ok: true }; });
+route('DELETE', '/plans/:id', async ({ params }) => { await mutate((d) => F.deletePlan(d, idp(params))); return { ok: true }; });
+route('POST', '/plans/:id/items', async ({ params, body }) => ({ id: await mutate((d) => F.savePlanItem(d, idp(params), null, body, nowIso())) }));
+route('PUT', '/plans/:id/items/:itemId', async ({ params, body }) => ({ id: await mutate((d) => F.savePlanItem(d, idp(params), Number(params.itemId), body, nowIso())) }));
+route('DELETE', '/plans/:id/items/:itemId', async ({ params }) => { await mutate((d) => F.deletePlanItem(d, idp(params), Number(params.itemId), nowIso())); return { ok: true }; });
 // Every reminder in ONE list for the notification bell: card bills, bill / EMI due dates, timed tasks (same rules as the dashboard cards) and recurring items that are due.
 route('GET', '/notifications', () => {
   const s = snapshot(), t = today(), data = ctx.store.data;

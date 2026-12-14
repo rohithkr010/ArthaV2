@@ -3,14 +3,31 @@ import { h, fdatetime, debounce } from '../util.js';
 import { get, post, put, del, qs } from '../api.js';
 import { sheet, field, empty, skeletons, confirmDialog, toast, fail, chip } from '../ui.js';
 
-export function openNoteView(note, { onChanged } = {}) {
-  sheet(note.title, (close) => h('div', { class: 'stack' },
-    h('div', { class: 'small muted' }, `Created ${fdatetime(note.createdAt)}${note.updatedAt !== note.createdAt ? ' \u00B7 Modified ' + fdatetime(note.updatedAt) : ''}`),
-    h('div', { style: { whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, note.content || '(empty note)'),
-    h('div', { class: 'row' }, h('button', { class: 'btn grow', onclick: () => { close(); openNoteForm({ note, onSaved: onChanged }); } }, '\u270E Edit'),
-      h('button', { class: 'btn grow', onclick: async () => { try { await put(`/notes/${note.id}/pin`, { pinned: !note.pinned }); toast(note.pinned ? 'Unpinned' : 'Pinned to the dashboard', 'ok'); close(); onChanged?.(); } catch (e) { fail(e); } } }, note.pinned ? 'Unpin' : '\uD83D\uDCCC Pin'))));
+/** The plain text that "Copy note" puts on the clipboard: the title, a blank line, then the whole body with its line breaks. Built from the note itself, never from page text. */
+export const noteClipboardText = (note) => `${note.title ?? ''}\n\n${note.content ?? ''}`;
+
+/** Writes text to the clipboard. Resolves true only when the write really succeeded (never claims success otherwise). */
+export async function copyText(text) {
+  try { if (!navigator.clipboard?.writeText) return false; await navigator.clipboard.writeText(text); return true; } catch { return false; }
 }
 
+export function openNoteView(note, { onChanged } = {}) {
+  sheet('Note', (close) => {
+    // only the title and body are selectable (long-press / selection handles / Ctrl+A); everything else in the dialog is not, so a "select all" cannot capture the app UI or timestamps
+    const text = h('div', { class: 'note-text', tabindex: 0, 'aria-label': 'Note text' }, h('div', { class: 'note-title' }, note.title), h('div', { class: 'note-body' }, note.content || '(empty note)'));
+    text.addEventListener('keydown', (e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') { e.preventDefault(); const sel = getSelection(); sel.removeAllRanges(); const r = document.createRange(); r.selectNodeContents(text); sel.addRange(r); } });
+    const copy = async (e) => {
+      const btn = e.currentTarget;
+      const ok = await copyText(noteClipboardText(note));
+      if (ok) toast('Note copied', 'ok'); else toast('Could not copy automatically. Select the text with your finger or mouse and use Copy.', 'err');
+      btn.focus?.();
+    };
+    return h('div', { class: 'stack' },
+      h('div', { class: 'small muted' }, `Created ${fdatetime(note.createdAt)}${note.updatedAt !== note.createdAt ? ' \u00B7 Modified ' + fdatetime(note.updatedAt) : ''}`), text,
+      h('div', { class: 'row' }, h('button', { class: 'btn grow', type: 'button', onclick: copy }, '\u2398 Copy note'), h('button', { class: 'btn grow', onclick: () => { close(); openNoteForm({ note, onSaved: onChanged }); } }, '\u270E Edit')),
+      h('div', { class: 'row' }, h('button', { class: 'btn grow', onclick: async () => { try { await put(`/notes/${note.id}/pin`, { pinned: !note.pinned }); toast(note.pinned ? 'Unpinned' : 'Pinned to the dashboard', 'ok'); close(); onChanged?.(); } catch (e) { fail(e); } } }, note.pinned ? 'Unpin' : '\uD83D\uDCCC Pin to dashboard'), h('button', { class: 'btn grow', onclick: close }, 'Close')));
+  }, { cls: 'note-view' });
+}
 export function openNoteForm({ note, onSaved } = {}) {
   sheet(note ? 'Edit note' : 'New note', (close) => {
     const title = h('input', { type: 'text', maxlength: 120, value: note?.title || '', placeholder: 'Title' }), content = h('textarea', { rows: 8, maxlength: 20000, placeholder: 'Write your note\u2026' }, note?.content || '');

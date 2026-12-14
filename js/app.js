@@ -10,17 +10,19 @@ import { openTxnForm, openRefundForm, pickStatementToPay } from './forms.js';
 import { cardForm } from './views/master.js';
 import { openAccountForm } from './views/accountpanel.js';
 import { createBell } from './views/notifications.js';
+import { initNav, lockNav, unlockNav, clearLock, isLocked, markRouted } from './nav.js';
+initNav();
 
 const NAV = [
   { id: 'dashboard', label: 'Dashboard', icon: '🏠' }, { id: 'transactions', label: 'Transactions', icon: '🧾' }, { id: 'cards', label: 'Credit Cards', icon: '💳' },
   { id: 'accounts', label: 'Accounts', icon: '🏦' }, { id: 'budgets', label: 'Budgets', icon: '🎯' }, { id: 'reports', label: 'Reports', icon: '📊' }, { id: 'todos', label: 'To-Do List', icon: '✅' },
-  { id: 'notes', label: 'Notes', icon: '📝' }, { id: 'recurring', label: 'Recurring', icon: '🔁' }, { id: 'import', label: 'Import', icon: '📥' },
+  { id: 'notes', label: 'Notes', icon: '📝' }, { id: 'recurring', label: 'Recurring', icon: '🔁' }, { id: 'import', label: 'Import', icon: '📥' }, { id: 'planner', label: 'Planner', icon: '🧮' },
   { id: 'master', label: 'Master Settings', icon: '🗂️' }, { id: 'settings', label: 'App Settings', icon: '⚙️' },
 ];
-const MORE = ['accounts', 'notes', 'recurring', 'import', 'reports', 'todos', 'master', 'settings'];   // everything that is not in the bottom bar
+const MORE = ['accounts', 'notes', 'recurring', 'planner', 'import', 'reports', 'todos', 'master', 'settings'];   // everything that is not in the bottom bar
 const VIEWS = {
   dashboard: () => import('./views/dashboard.js'), transactions: () => import('./views/transactions.js'), cards: () => import('./views/cards.js'), budgets: () => import('./views/budgets.js'),
-  reports: () => import('./views/reports.js'), accounts: () => import('./views/accounts.js'), notes: () => import('./views/notes.js'), recurring: () => import('./views/recurring.js'), import: () => import('./views/import.js'), todos: () => import('./views/todos.js'), master: () => import('./views/master.js'), settings: () => import('./views/settings.js'),
+  reports: () => import('./views/reports.js'), accounts: () => import('./views/accounts.js'), notes: () => import('./views/notes.js'), recurring: () => import('./views/recurring.js'), import: () => import('./views/import.js'), planner: () => import('./views/planner.js'), todos: () => import('./views/todos.js'), master: () => import('./views/master.js'), settings: () => import('./views/settings.js'),
 };
 const root = document.getElementById('app');
 let status = null, shellMounted = false, lockTimer = null, lastTouch = Date.now(), lastPing = 0, hiddenAt = null, cleanup = null, renderToken = 0;
@@ -39,14 +41,15 @@ async function boot() {
 }
 
 function showLock() {
-  stopActivityWatch();
+  stopActivityWatch(); lockNav();                                  // close every dialog and freeze navigation on the page being left
+  document.getElementById('view')?.replaceChildren();            // protected content is removed from the page while locked
   get('/auth/status').then((s) => {
     status = s;
     if (s.state === 'none') return boot();
     const cover = h('div', { class: 'lockcover' });
     document.querySelectorAll('.lockcover,.overlay').forEach((n) => n.remove());
     document.body.append(cover);
-    renderLock(cover, s, { onUnlocked: async () => { cover.remove(); await loadMeta().catch(() => {}); startActivityWatch(); dailyAutoBackup().catch(() => {}); if (shellMounted) route(); else boot(); }, onLogout: async () => { await post('/auth/logout'); cover.remove(); boot(); } });
+    renderLock(cover, s, { onUnlocked: async () => { cover.remove(); await unlockNav(); await loadMeta().catch(() => {}); startActivityWatch(); dailyAutoBackup().catch(() => {}); if (shellMounted) route(); else boot(); }, onLogout: async () => { await post('/auth/logout'); clearLock(); cover.remove(); boot(); } });
   }).catch(() => {});
 }
 export async function lockNow() { try { await post('/auth/lock'); } catch { } showLock(); }
@@ -98,7 +101,7 @@ const FAB = {
   cards: { icon: '\uD83D\uDCB3', badge: '+', label: 'Add credit card', run: () => cardForm(null, async () => { await loadMeta(); route(); }) },
   accounts: { icon: '\uD83C\uDFE6', badge: '+', label: 'Add account', run: () => openAccountForm({ onSaved: () => route() }) },
 };
-const FAB_HIDDEN = ['master', 'settings', 'todos', 'notes', 'recurring', 'import'];
+const FAB_HIDDEN = ['master', 'settings', 'todos', 'notes', 'recurring', 'import', 'planner'];
 function applyFab(pageId) {
   const fab = document.querySelector('.fab'), kind = FAB[pageId] ? pageId : 'txn', c = FAB[kind];
   fab.replaceChildren(h('span', { class: 'fab-ico', 'aria-hidden': 'true' }, c.icon), c.badge ? h('span', { class: 'fab-badge', 'aria-hidden': 'true' }, c.badge) : null);
@@ -107,7 +110,8 @@ function applyFab(pageId) {
 }
 
 async function route() {
-  if (!shellMounted) return;
+  if (!shellMounted || isLocked()) return;
+  markRouted();
   const id = (location.hash.replace(/^#\/?/, '').split(/[/?]/)[0]) || 'dashboard';
   const def = NAV.find((n) => n.id === id) || NAV[0];
   if (def.id !== id) location.hash = '#/dashboard';

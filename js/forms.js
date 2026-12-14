@@ -196,7 +196,7 @@ export async function openTxnDetail(id, onChange) {
     return h('div', { class: 'stack' },
       h('div', { class: 'center' }, h('div', { class: 'muted small' }, cap(t.type)), h('div', { class: 'amt', style: { fontSize: '30px', fontWeight: 800 } }, sign + fmt(t.amountPaise)), t.status ? chip(cap(t.status) , t.status) : null),
       h('div', null,
-        row('Date', fdate(t.date)), row('Description', t.description), row('Category', t.category ? `${t.category}${t.subCategory ? ' › ' + t.subCategory : ''}` : ''),
+        row('Date', fdate(t.date)), row('Description', t.description), row('Recurring', t.recurring?.series ? t.recurring.series + (t.recurring.label ? ' · ' + t.recurring.label : '') : ''), row('Category', t.category ? `${t.category}${t.subCategory ? ' › ' + t.subCategory : ''}` : ''),
         row(t.type === 'income' ? 'Received in' : t.type === 'transfer' ? 'From' : 'Payment method', t.paymentMethod || (t.type === 'refund' ? '' : '')), row('To', t.toPaymentMethod), row('Credit card', t.cardName),
         row('Income source', t.source), row('Statement date', t.statementDate && fdate(t.statementDate)), row('Payment due', t.dueDate && fdate(t.dueDate)),
         row('Notes', t.notes), row('Transaction ID', '#' + t.id), row('Linked to', t.linkedTxnId ? '#' + t.linkedTxnId : ''),

@@ -2,7 +2,7 @@ import { h, fmt, fdate, weekday, debounce, monthStart, monthEnd, cap, dateInput 
 import { openReconcile } from './accounts.js';
 import { openAuditLog } from './audit.js';
 import { get, qs } from '../api.js';
-import { state, cats, subsOf, pms } from '../state.js';
+import { state, cats, subsOf, pms, onMetaWhileMounted } from '../state.js';
 import { options, skeletons, empty, fail } from '../ui.js';
 import { openTxnForm, openTxnDetail } from '../forms.js';
 import { txnRow } from './dashboard.js';
@@ -21,6 +21,7 @@ export async function render(root) {
   const fillSub = () => options(sub, f.categoryId ? subsOf(f.categoryId, false).map((s) => ({ value: s.id, label: s.name })) : [], { placeholder: 'All sub-categories', value: f.subCategoryId });
   fillSub();
   options(pm, pms({ activeOnly: false }).map((p) => ({ value: p.id, label: p.name })), { placeholder: 'All methods', value: f.paymentMethodId });
+  onMetaWhileMounted(pm, () => options(pm, pms({ activeOnly: false }).map((p) => ({ value: p.id, label: p.name })), { placeholder: 'All methods', value: pm.value }));
   options(sort, [{ value: 'date:desc', label: 'Newest first' }, { value: 'date:asc', label: 'Oldest first' }, { value: 'amount:desc', label: 'Amount: high to low' }, { value: 'amount:asc', label: 'Amount: low to high' }, { value: 'category:asc', label: 'Category A–Z' }], { value: `${f.sort}:${f.dir}` });
 
   let items = [];

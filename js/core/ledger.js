@@ -84,8 +84,9 @@ export function balances(s, month, today, stmts) {
   };
 }
 
-export function budgetLines(s, month) {
-  const from = D.parseMonth(month), to = D.endOfMonth(from);
+/** Budget usage for a month. cutoff (optional, inclusive) measures month-to-date: only spending up to that day counts. Without it the whole month counts (the live budget screens). */
+export function budgetLines(s, month, cutoff = null) {
+  const from = D.parseMonth(month), full = D.endOfMonth(from), to = cutoff && cutoff < full ? cutoff : full;
   const spend = spendEntries(s).filter((e) => e.date >= from && e.date <= to);
   const net = (es) => sumBy(es, (e) => (e.isRefund ? -e.amountPaise : e.amountPaise));
   const lines = [];

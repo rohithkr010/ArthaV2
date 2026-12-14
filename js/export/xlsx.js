@@ -37,7 +37,7 @@ export async function buildXlsx(r, s, kind = 'complete') {
   const wb = new Workbook(), used = new Set();
   kind = (kind || 'complete').toLowerCase();
   summarySheet(wb, used, r);
-  if (kind === 'detailed' || kind === 'complete') { transactionSheet(wb, used, r); refundSheet(wb, used, r); cardPaymentSheet(wb, used, r); }
+  if (kind === 'detailed' || kind === 'complete') { transactionSheet(wb, used, r); refundSheet(wb, used, r); cardPaymentSheet(wb, used, r); recurringSheet(wb, used, r); }
   if (kind === 'complete') {
     categorySheet(wb, used, r); subCategorySheet(wb, used, r); cardDuesSheet(wb, used, r); incomeSheet(wb, used, r); methodSheet(wb, used, r); fundingSheet(wb, used, r); accountSheet(wb, used, r); budgetSheet(wb, used, r); cashFlowSheet(wb, used, r);
     // one worksheet per category, generated dynamically from the category master (categories that have transactions in range)
@@ -144,11 +144,11 @@ function categoryDetailSheet(wb, used, r, cat) {
 }
 
 function transactionSheet(wb, used, r) {
-  const ws = newSheet(wb, used, 'Transaction Details', 'Transaction Details', r, [['Transaction ID', 14], ['Transaction Date', 15], ['Transaction Type', 14], ['Category', 18], ['Sub-category', 18], ['Description', 36], ['Payment Channel', 22], ['Funding Source', 24], ['Credit Card Name', 20], ['Transaction Amount', 18], ['Linked Transaction ID', 14], ['Credit Card Statement Date', 16], ['Credit Card Payment Due Date', 16], ['Payment Status', 20], ['Notes', 30]]);
+  const ws = newSheet(wb, used, 'Transaction Details', 'Transaction Details', r, [['Transaction ID', 14], ['Transaction Date', 15], ['Transaction Type', 14], ['Category', 18], ['Sub-category', 18], ['Description', 36], ['Payment Channel', 22], ['Funding Source', 24], ['Credit Card Name', 20], ['Transaction Amount', 18], ['Linked Transaction ID', 14], ['Credit Card Statement Date', 16], ['Credit Card Payment Due Date', 16], ['Payment Status', 20], ['Notes', 30], ['Recurring Series / Installment', 28]]);
   let row = ws.row; const first = row;
   for (const t of r.transactions) {
     ws.set(row, 1, t.id); dat(ws, row, 2, t.date); ws.set(row, 3, t.type); ws.set(row, 4, t.category); ws.set(row, 5, t.subCategory); ws.set(row, 6, t.description); ws.set(row, 7, t.paymentChannel ?? t.paymentMethod); ws.set(row, 8, t.fundingSource ?? ''); ws.set(row, 9, t.creditCard);
-    cur(ws, row, 10, t.amountPaise); if (t.linkedTxnId != null) ws.set(row, 11, t.linkedTxnId); dat(ws, row, 12, t.statementDate); dat(ws, row, 13, t.dueDate); ws.set(row, 14, t.paymentStatus); ws.set(row, 15, t.notes); row++;
+    cur(ws, row, 10, t.amountPaise); if (t.linkedTxnId != null) ws.set(row, 11, t.linkedTxnId); dat(ws, row, 12, t.statementDate); dat(ws, row, 13, t.dueDate); ws.set(row, 14, t.paymentStatus); ws.set(row, 15, t.notes); if (t.recurringSeries) ws.set(row, 16, t.recurringSeries + (t.recurringLabel ? ' \u00B7 ' + t.recurringLabel : '')); row++;
   }
   const last = row - 1; ws.row = row;
   if (last >= first) {
@@ -183,6 +183,21 @@ function accountSheet(wb, used, r) {
   if (row > first) [3, 4, 5, 6, 7, 8].forEach((c) => { const l = colLetter(c); const key = ['openingPaise', 'creditsPaise', 'debitsPaise', 'transfersInPaise', 'transfersOutPaise', 'balancePaise'][c - 3]; const all = [...a.rows, ...(a.hasUnassigned ? [a.unassigned] : [])]; money(ws, row, c, `SUM(${l}${first}:${l}${row - 1})`, R(sumBy(all, (x) => x[key]))); });
   totalRow(ws, row, 8); ws.row = row + 1; filter(ws, 8);
   ws.cf.push({ sqref: `H${first}:H${Math.max(first, row - 1)}`, type: 'cellIs', operator: 'lessThan', formula: '0', dxf: cfRed(wb) });
+}
+/** Recurring series: paid entries and still-unpaid scheduled occurrences for the period, with the overall paid / pending count of finite series. Informational only: no totals here feed any other sheet. */
+function recurringSheet(wb, used, r) {
+  const ws = newSheet(wb, used, 'Recurring Transactions', 'Recurring Transactions (informational; not added to any total)', r, [['Series', 26], ['Kind', 12], ['Entry', 14], ['Scheduled Date', 15], ['Recorded Date', 15], ['Amount', 16], ['Status', 14], ['Installment', 14], ['Overall Paid', 12], ['Overall Pending', 14], ['Schedule Total', 14]]);
+  let row = ws.row;
+  for (const s of r.recurring || []) {
+    const entries = [...s.paid.map((p) => ({ ...p, status: 'Paid' })), ...s.pending.map((p) => ({ ...p, status: p.status === 'skipped' ? 'Skipped (unpaid)' : 'Pending' }))].sort((a, b) => (a.scheduledDate || a.date).localeCompare(b.scheduledDate || b.date));
+    entries.forEach((e, i) => {
+      ws.set(row, 1, s.name); ws.set(row, 2, s.isEmi ? 'EMI' : 'Recurring'); ws.set(row, 3, e.status === 'Paid' ? 'Posted' : 'Scheduled'); dat(ws, row, 4, e.scheduledDate || e.date); if (e.status === 'Paid') dat(ws, row, 5, e.date);
+      cur(ws, row, 6, e.amountPaise); ws.set(row, 7, e.status); if (e.label) ws.set(row, 8, e.label);
+      if (i === 0) { ws.set(row, 9, s.summary.paid); if (s.summary.total != null) { ws.set(row, 10, s.summary.pending); ws.set(row, 11, s.summary.total); } }
+      row++;
+    });
+  }
+  ws.row = row; filter(ws, 11);
 }
 function refundSheet(wb, used, r) {
   const ws = newSheet(wb, used, 'Refund Details', 'Refund Details (not income)', r, [['Refund ID', 11], ['Refund Date', 14], ['Original Expense ID', 14], ['Original Date', 14], ['Original Description', 34], ['Category', 18], ['Sub-category', 18], ['Payment Method', 22], ['Credit Card', 20], ['Refund Amount', 16], ['Applied To', 40], ['Notes', 28]]);

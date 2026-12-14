@@ -1,4 +1,5 @@
 import { h, clear } from './util.js';
+import { pushOverlay } from './nav.js';
 
 const toastHost = () => document.getElementById('toasts');
 export function toast(msg, type = '') {
@@ -19,10 +20,13 @@ export const empty = (icon, title, text, action) =>
 export const chip = (text, kind = '') => h('span', { class: 'chip ' + kind }, text);
 
 /** Bottom sheet / modal. build(close) returns the body node. */
-export function sheet(title, build, { wide = false } = {}) {
+export function sheet(title, build, { wide = false, cls = '' } = {}) {
   const prevFocus = document.activeElement;
-  const overlay = h('div', { class: 'overlay', role: 'dialog', 'aria-modal': 'true', 'aria-label': title });
-  const close = () => { overlay.remove(); document.removeEventListener('keydown', onKey); prevFocus?.focus?.(); };
+  const overlay = h('div', { class: ('overlay ' + cls).trim(), role: 'dialog', 'aria-modal': 'true', 'aria-label': title });
+  // dispose() only removes the dialog (used when Back, navigation or lock closes it); close() also gives its history entry back (see nav.js)
+  const dispose = () => { overlay.remove(); document.removeEventListener('keydown', onKey); prevFocus?.focus?.(); };
+  let release = () => {};
+  const close = () => { release(); dispose(); };
   const onKey = (e) => {
     if (e.key === 'Escape') { if ([...document.querySelectorAll('.overlay')].pop() === overlay) close(); return; }
     // keep keyboard focus inside the topmost dialog
@@ -41,7 +45,7 @@ export function sheet(title, build, { wide = false } = {}) {
   overlay.addEventListener('pointerdown', (e) => { if (e.target === overlay) close(); });
   document.addEventListener('keydown', onKey);
   window.dispatchEvent(new Event('artha-modal-open'));   // floating chart labels, if any, are dismissed before the dialog appears
-  document.body.append(overlay);
+  document.body.append(overlay); release = pushOverlay(dispose);
   body.append(build(close, body));
   box.setAttribute('tabindex', '-1');   // a dialog without a field still receives focus, so keyboard and screen-reader users land inside it
   setTimeout(() => (overlay.querySelector('input:not([type=hidden]),select,textarea,button.primary') || box).focus?.({ preventScroll: true }), 50);

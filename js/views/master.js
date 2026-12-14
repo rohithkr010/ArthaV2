@@ -81,7 +81,8 @@ export async function methodForm(p, done, { types = null, title = null } = {}) {
   sheet(title || (p ? 'Edit payment method' : 'New payment method'), (close) => {
     const name = h('input', { type: 'text', maxlength: 60, value: p?.name || '', placeholder: 'e.g. Google Pay, HDFC Savings, Google Wallet Tap & Pay' });
     const type = h('select', { disabled: !!p && used > 0 });
-    options(type, Object.entries(PM_TYPES).filter(([value]) => !types || types.includes(value)).map(([value, label]) => ({ value, label })), { value: p?.type || (types ? types[0] : 'bank') });
+    // a credit card is added once, from Credit Cards > Add credit card (its billing cycle needs its own form); it is no longer a type offered for NEW payment methods
+    options(type, Object.entries(PM_TYPES).filter(([value]) => (!types || types.includes(value)) && (p || value !== 'credit_card')).map(([value, label]) => ({ value, label })), { value: p?.type || (types ? types[0] : 'bank') });
     const bank = h('input', { type: 'text', maxlength: 60, value: p?.bank || '', placeholder: 'e.g. HDFC Bank (optional)' });
     const desc = h('input', { type: 'text', maxlength: 200, value: p?.description || '', placeholder: 'Optional' });
     const link = h('select'); options(link, state.meta.paymentMethods.filter((x) => x.type === 'bank' && (x.active || x.id === p?.linkedAccountId)).map((x) => ({ value: x.id, label: x.name })), { placeholder: 'Not linked', value: p?.linkedAccountId });
@@ -94,14 +95,14 @@ export async function methodForm(p, done, { types = null, title = null } = {}) {
       const t = type.value;
       fLink.classList.toggle('hidden', t !== 'debit_card'); fOpen.classList.toggle('hidden', !['bank', 'cash'].includes(t));
       note.textContent = t === 'upi' || t === 'tap_pay' ? 'This is a payment CHANNEL. It keeps no balance and no liability: when you pay with it you choose the funding source (bank account, debit card or credit card).'
-        : t === 'credit_card' ? 'Choose Save to open the credit card form, where you set the statement day and payment due day.' : t === 'bank' ? 'Bank accounts can be used for transfers, income and paying credit card bills.' : '';
+        : t === 'bank' ? 'Bank accounts can be used for transfers, income and paying credit card bills.' : '';
       note.classList.toggle('hidden', !note.textContent);
     };
     type.addEventListener('change', sync); sync();
-    return h('div', { class: 'stack' }, field('Name', name), field('Type', type, { hint: p && used > 0 ? `The type is locked because ${used} record${used === 1 ? ' uses' : 's use'} this method. Edit its details, or create a new method.` : 'The type can be changed only while nothing uses this method.' }), note, fBank, fLink, fOpen, field('Description', desc),
+    const cardLink = !p && !types ? h('div', { class: 'small muted' }, 'To add a credit card use ', h('a', { href: '#/cards', onclick: () => { close(); setTimeout(() => cardForm(null, done), 0); } }, 'Credit Cards \u203A Add credit card'), '.') : null;
+    return h('div', { class: 'stack' }, cardLink, field('Name', name), field('Type', type, { hint: p && used > 0 ? `The type is locked because ${used} record${used === 1 ? ' uses' : 's use'} this method. Edit its details, or create a new method.` : 'The type can be changed only while nothing uses this method.' }), note, fBank, fLink, fOpen, field('Description', desc),
       h('label', { class: 'check' }, active, h('span', null, h('b', null, 'Active'), h('span', { class: 'small muted', style: { display: 'block' } }, 'Inactive methods are hidden from new entries. All historical transactions keep working.'))), msg,
       h('button', { class: 'btn primary block', onclick: async (e) => {
-        if (!p && type.value === 'credit_card') { close(); cardForm(null, done); return; }
         const op = ['bank', 'cash'].includes(type.value) && opening.value.trim() ? toPaise(opening.value.replace('-', '')) : 0, neg = opening.value.trim().startsWith('-');
         if (op == null) { msg.textContent = 'Enter a valid opening balance.'; msg.classList.remove('hidden'); return; }
         e.currentTarget.disabled = true;

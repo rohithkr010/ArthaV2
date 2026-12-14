@@ -12,6 +12,7 @@ import { openPaymentForm, openTxnForm } from '../forms.js';
 import { openTodoForm } from './todos.js';
 import { modifyAndRecord } from './recurring.js';
 import * as DC from '../core/dates.js';
+import { pushOverlay } from '../nav.js';
 
 const ICON = { card: '💳', bill: '🧾', todo: '✅', recurring: '🔁', backup: '💾' };
 const KIND = { card: 'Credit card payment', bill: 'Bill', todo: 'Task', recurring: 'Recurring', backup: 'Backup' };
@@ -19,7 +20,7 @@ const ago = (r) => { const n = Math.abs(r.daysLeft ?? 0); return r.level === 'ov
 
 /** { button, refresh, close }. `onChanged` re-renders the page behind after an action saved something. */
 export function createBell({ onChanged } = {}) {
-  let items = [], panel = null;
+  let items = [], panel = null, release = () => {};
   const badge = h('span', { class: 'bell-badge hidden', 'aria-hidden': 'true' });
   const button = h('button', { class: 'btn ghost sm bell', type: 'button', 'aria-haspopup': 'dialog', 'aria-expanded': 'false', onclick: () => (panel ? close() : openPanel()) }, h('span', { class: 'bell-ico', 'aria-hidden': 'true' }, '🔔'), badge);
 
@@ -70,10 +71,11 @@ export function createBell({ onChanged } = {}) {
   const onKey = (e) => { if (e.key === 'Escape' && panel && !document.querySelector('.overlay')) { close(); button.focus(); } };
   function openPanel() {
     panel = h('div', { class: 'bell-panel', role: 'dialog', 'aria-label': 'Notifications' }); document.body.append(panel); button.setAttribute('aria-expanded', 'true'); drawPanel(); refresh();
-    document.addEventListener('pointerdown', onOutside, true); document.addEventListener('keydown', onKey);
+    document.addEventListener('pointerdown', onOutside, true); document.addEventListener('keydown', onKey); release = pushOverlay(hide);   // Back closes the panel first
     setTimeout(() => (panel?.querySelector('.item') || panel?.querySelector('button'))?.focus?.({ preventScroll: true }), 30);
   }
-  function close() { if (!panel) return; panel.remove(); panel = null; button.setAttribute('aria-expanded', 'false'); document.removeEventListener('pointerdown', onOutside, true); document.removeEventListener('keydown', onKey); }
+  function hide() { if (!panel) return; panel.remove(); panel = null; button.setAttribute('aria-expanded', 'false'); document.removeEventListener('pointerdown', onOutside, true); document.removeEventListener('keydown', onKey); }
+  function close() { release(); release = () => {}; hide(); }
 
   // keep the count current: after any change to the data, when the app comes back to the front, and as the clock passes due times
   const soon = debounce(refresh, 350);

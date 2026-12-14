@@ -1,13 +1,13 @@
-import { h, fmt, fmt0, fdate, fdateShort, ymd, parseYmd, addDays, mondayOf, monthStart, monthEnd, addMonths, monthName, cap, weekday, dateInput } from '../util.js';
+import { h, fmt, fmt0, fdate, fdateShort, ymd, parseYmd, addDays, weekStartOf, weekEndOf, monthStart, monthEnd, addMonths, monthName, cap, weekday, dateInput } from '../util.js';
 import { get, qs, download } from '../api.js';
-import { state, cats, subsOf, pms, PM_TYPES } from '../state.js';
+import { state, cats, subsOf, pms, PM_TYPES, onMetaWhileMounted } from '../state.js';
 import { options, skeletons, empty, chip, toast, fail, segmented, field } from '../ui.js';
 import { donut, legend, bars, line, progress, PALETTE } from '../charts.js';
 import { txnRow } from './dashboard.js';
 import { openTxnDetail } from '../forms.js';
 import { openStatementDetail } from './cards.js';
 
-const TABS = [['overview', 'Overview'], ['income', 'Income'], ['expense', 'Expenses'], ['category', 'Categories'], ['sub', 'Sub-categories'], ['method', 'Payment methods'], ['budget', 'Budget vs actual'],
+const TABS = [['overview', 'Overview'], ['income', 'Income'], ['expense', 'Expenses'], ['category', 'Categories'], ['sub', 'Sub-categories'], ['method', 'Payment methods'], ['recurring', 'Recurring'], ['budget', 'Budget vs actual'],
   ['stmts', 'Card statements'], ['current', 'Card dues · this month'], ['next', 'Card dues · next month'], ['upcoming', 'Upcoming payments'], ['refunds', 'Refunds'], ['cash', 'Cash flow'], ['avail', 'Available balance']];
 
 const P = { preset: 'month', anchor: null, from: '', to: '', categoryId: '', subCategoryId: '', paymentMethodId: '', cardId: '', fundingSourceId: '', paymentType: '', tab: 'overview' };
@@ -15,12 +15,12 @@ const P = { preset: 'month', anchor: null, from: '', to: '', categoryId: '', sub
 function range() {
   const a = P.anchor || (P.anchor = state.today);
   if (P.preset === 'day') return [a, a];
-  if (P.preset === 'week') { const m = mondayOf(a); return [m, addDays(m, 6)]; }
+  if (P.preset === 'week') return [weekStartOf(a), weekEndOf(a)];
   if (P.preset === 'month') return [monthStart(a.slice(0, 7)), monthEnd(a.slice(0, 7))];
   if (P.preset === 'year') return [a.slice(0, 4) + '-01-01', a.slice(0, 4) + '-12-31'];
   return [P.from || monthStart(state.today.slice(0, 7)), P.to || state.today];
 }
-const label = ([f, t]) => P.preset === 'day' ? fdate(f) : P.preset === 'week' ? `${fdate(f)} – ${fdate(t)}` : P.preset === 'month' ? monthName(f.slice(0, 7)) : P.preset === 'year' ? f.slice(0, 4) : `${fdate(f)} – ${fdate(t)}`;
+const label = ([f, t]) => P.preset === 'day' ? fdate(f) : P.preset === 'week' ? `${f === weekStartOf(state.today) ? 'This week · ' : f === addDays(weekStartOf(state.today), -7) ? 'Previous week · ' : ''}${fdate(f)} – ${fdate(t)}` : P.preset === 'month' ? monthName(f.slice(0, 7)) : P.preset === 'year' ? f.slice(0, 4) : `${fdate(f)} – ${fdate(t)}`;
 const step = (n) => { const a = P.anchor; P.anchor = P.preset === 'day' ? addDays(a, n) : P.preset === 'week' ? addDays(a, 7 * n) : P.preset === 'month' ? addMonths(a.slice(0, 7), n) + '-01' : `${Number(a.slice(0, 4)) + n}-01-01`; };
 const gran = () => ({ day: 'day', week: 'day', month: 'day', year: 'month' })[P.preset] || '';
 const params = () => { const [from, to] = range(); return { from, to, granularity: gran(), categoryId: P.categoryId, subCategoryId: P.subCategoryId, paymentMethodId: P.paymentMethodId, cardId: P.cardId, fundingSourceId: P.fundingSourceId, paymentType: P.paymentType }; };
@@ -51,10 +51,13 @@ export async function render(root) {
   const cat = h('select', { 'aria-label': 'Category' }), sub = h('select', { 'aria-label': 'Sub-category' }), pm = h('select', { 'aria-label': 'Payment channel / method' }), card = h('select', { 'aria-label': 'Credit card' }), fund = h('select', { 'aria-label': 'Funding source' }), ptype = h('select', { 'aria-label': 'Payment type' });
   const fillSub = () => options(sub, P.categoryId ? subsOf(P.categoryId, false).map((s) => ({ value: s.id, label: s.name })) : [], { placeholder: 'All', value: P.subCategoryId });
   options(cat, cats(false).map((c) => ({ value: c.id, label: c.name })), { placeholder: 'All', value: P.categoryId }); fillSub();
-  options(pm, pms({ activeOnly: false }).map((p) => ({ value: p.id, label: p.name })), { placeholder: 'All', value: P.paymentMethodId });
-  options(fund, state.meta.paymentMethods.filter((p) => ['bank', 'cash', 'debit_card', 'credit_card'].includes(p.type)).map((p) => ({ value: p.id, label: p.name })), { placeholder: 'All', value: P.fundingSourceId });
+  const fillMeta = (keep) => {
+  options(pm, pms({ activeOnly: false }).map((p) => ({ value: p.id, label: p.name })), { placeholder: 'All', value: keep ? pm.value : P.paymentMethodId });
+  options(fund, state.meta.paymentMethods.filter((p) => ['bank', 'cash', 'debit_card', 'credit_card'].includes(p.type)).map((p) => ({ value: p.id, label: p.name })), { placeholder: 'All', value: keep ? fund.value : P.fundingSourceId });
   options(ptype, Object.entries(PM_TYPES).map(([value, label]) => ({ value, label })), { placeholder: 'All', value: P.paymentType });
-  options(card, state.meta.cards.map((c) => ({ value: c.id, label: c.name })), { placeholder: 'All', value: P.cardId });
+  options(card, state.meta.cards.map((c) => ({ value: c.id, label: c.name })), { placeholder: 'All', value: keep ? card.value : P.cardId });
+  };
+  fillMeta(false); onMetaWhileMounted(card, () => fillMeta(true));   // new cards / accounts appear in these filters while the page is open; the chosen filters stay
   cat.addEventListener('change', () => { P.categoryId = cat.value; P.subCategoryId = ''; fillSub(); load(); }); sub.addEventListener('change', () => { P.subCategoryId = sub.value; load(); });
   pm.addEventListener('change', () => { P.paymentMethodId = pm.value; load(); }); fund.addEventListener('change', () => { P.fundingSourceId = fund.value; load(); }); ptype.addEventListener('change', () => { P.paymentType = ptype.value; load(); }); card.addEventListener('change', () => { P.cardId = card.value; load(); });
   // a long selected name is cut short inside the box, so the full text is also the tooltip (and the dropdown list always shows it in full)
@@ -141,8 +144,11 @@ const TAB = {
   },
   budget(r) {
     const warn = state.meta.settings.warnPercent;
-    return card(`Budget versus actual · ${monthName(r.to.slice(0, 7))}`, r.budgets.length ? h('div', { class: 'stack' }, r.budgets.map((b) => h('div', { class: 'stack sm', style: { padding: '8px 0', borderBottom: '1px solid var(--border)' } }, h('div', { class: 'row between' }, h('b', null, (b.parentName ? b.parentName + ' › ' : '') + b.name), chip(b.level === 'over' ? 'Exceeded' : b.level === 'warn' ? 'Warning' : 'On track', b.level)), progress(b.actualPaise, b.budgetPaise, warn),
-      h('div', { class: 'row between small' }, h('span', { class: 'amt' }, `${fmt(b.actualPaise)} of ${fmt(b.budgetPaise)} (${b.percentUsed}%)`), b.exceededPaise ? h('b', { class: 'neg amt' }, 'Over by ' + fmt(b.exceededPaise)) : h('span', { class: 'amt muted' }, fmt(b.remainingPaise) + ' left'))))) : empty('🎯', 'No budgets set for this month', null, h('a', { class: 'btn sm', href: '#/budgets' }, 'Set budgets')));
+    // month-to-date as of the report's last day (a week that crosses a month shows one period per month)
+    const periods = r.budgetPeriods?.length ? r.budgetPeriods : [{ month: r.to.slice(0, 7), asOf: r.budgetAsOf, lines: r.budgets }];
+    const line = (b) => h('div', { class: 'stack sm', style: { padding: '8px 0', borderBottom: '1px solid var(--border)' } }, h('div', { class: 'row between' }, h('b', null, (b.parentName ? b.parentName + ' \u203A ' : '') + b.name), chip(b.level === 'over' ? 'Exceeded' : b.level === 'warn' ? 'Warning' : 'On track', b.level)), progress(b.actualPaise, b.budgetPaise, warn),
+      h('div', { class: 'row between small' }, h('span', { class: 'amt' }, `${fmt(b.actualPaise)} of ${fmt(b.budgetPaise)} (${b.percentUsed}%)`), b.exceededPaise ? h('b', { class: 'neg amt' }, 'Over by ' + fmt(b.exceededPaise)) : h('span', { class: 'amt muted' }, fmt(b.remainingPaise) + ' left')));
+    return h('div', { class: 'stack' }, ...periods.map((p) => card(`Budget versus actual \u00B7 ${monthName(p.month)}${p.asOf && p.asOf < monthEnd(p.month) ? ' \u00B7 month-to-date as of ' + fdate(p.asOf) : ''}`, p.lines.length ? h('div', { class: 'stack' }, p.lines.map(line)) : empty('\uD83C\uDFAF', 'No budgets set for this month', null, h('a', { class: 'btn sm', href: '#/budgets' }, 'Set budgets')))));
   },
   stmts(r) { return card('Credit card statement report', r.statements.length ? stRows(r.statements) : none('No credit card statements for this selection.')); },
   current(r) {
@@ -155,6 +161,15 @@ const TAB = {
     const list = [...all.values()].sort((a, b) => a.dueDate.localeCompare(b.dueDate));
     return card('Upcoming payment schedule (by due date)', list.length ? h('div', { class: 'list' }, list.map((v) => h('button', { class: 'item', onclick: () => openStatementDetail(v.key, () => {}) }, h('span', { class: 'avatar' }, v.status === 'overdue' ? '⚠️' : '📅'),
       h('div', { class: 'grow' }, h('div', { class: 't' }, `${fdate(v.dueDate)} · ${v.cardName}`), h('div', { class: 's' }, `Statement ${fdate(v.statementDate)} · ${v.basis === 'estimated' ? 'estimated' : 'billed'}`)), h('div', { class: 'right' }, h('div', { class: 'amt t' }, fmt(v.outstandingPaise)), chip(cap(v.status), v.status))))) : empty('🎉', 'No upcoming payments'));
+  },
+  recurring(r) {
+    const list = r.recurring || [];
+    if (!list.length) return card('Recurring transactions', none('No recurring payments are paid or scheduled in this period.'), h('div', { class: 'small muted' }, 'Posted payments are ordinary transactions and are already in every total; unpaid scheduled items are never counted as expenses.'));
+    return h('div', { class: 'stack' }, h('div', { class: 'alert' }, 'Informational. Posted payments are already in your expense totals; scheduled but unpaid occurrences are not expenses and are not added to any total. An installment keeps its own number (EMI 2/4) whatever period you view.'),
+      ...list.map((s) => card(`${s.name}${s.isEmi ? ' \u00B7 EMI' : ''}`,
+        h('div', { class: 'row wrap small' }, s.summary.openEnded ? [chip(`${s.summary.paid} paid`, s.summary.paid ? 'paid' : ''), h('span', { class: 'muted' }, 'No end date, so no total is shown')] : [chip(`${s.summary.paid} paid`, 'paid'), chip(`${s.summary.pending} pending`, s.summary.pending ? 'due' : ''), h('span', { class: 'muted' }, `of ${s.summary.total} across the whole schedule`), s.summary.completed ? chip('Completed', 'confirmed') : null]),
+        tbl([{ t: 'Scheduled', f: (x) => fdate(x.scheduledDate || x.date) }, { t: 'Recorded', f: (x) => (x.kind === 'paid' ? fdate(x.date) : '') }, { t: 'Installment', f: (x) => x.label || '' }, { t: 'Status', f: (x) => (x.kind === 'paid' ? 'Paid' : x.status === 'skipped' ? 'Skipped (unpaid)' : 'Pending') }, { t: 'Amount', r: true, f: (x) => fmt(x.amountPaise) }],
+          [...s.paid.map((p) => ({ ...p, kind: 'paid' })), ...s.pending.map((p) => ({ ...p, kind: 'pending' }))].sort((a, b) => (a.scheduledDate || a.date).localeCompare(b.scheduledDate || b.date))))));
   },
   refunds(r) {
     return card('Refund history', r.refunds.length ? tbl([{ t: 'Refund date', f: (x) => fdate(x.date) }, { t: 'Original expense', f: (x) => `${x.originalDescription || x.subCategory || x.category} (${fdate(x.originalDate)})` }, { t: 'Category', f: (x) => x.category + (x.subCategory ? ' › ' + x.subCategory : '') },

@@ -54,7 +54,7 @@ function draw(host, d, reload, ctx) {
   openMetric = (metric) => openSummaryDetail(metric, { month });
   const quick = h('div', { class: 'quick' },
     qbtn('💸', 'Add Income / Expense', () => openTxnForm({ type: 'expense', onSaved: reload })), qbtn('⇄', 'Transfer Amount', () => openTxnForm({ type: 'transfer', onSaved: reload })),
-    qbtn('↩️', 'Add Refund', () => openRefundForm({ onSaved: reload })), qbtn('💳', 'Record Card Payment', () => pickStatementToPay(reload)), qbtn('✅', 'Add To-Do', () => openTodoForm({ date: state.today, onSaved: reload })));
+    qbtn('↩️', 'Add Refund', () => openRefundForm({ onSaved: reload })), qbtn('💳', 'Record Card Payment', () => pickStatementToPay(reload)), qbtn('✅', 'Add To-Do', () => openTodoForm({ date: state.today, onSaved: reload })), qbtn('📝', 'Add Note', () => openNoteForm({ onSaved: reload })));
 
   const grid = h('div', { class: 'grid cards' },
     stat('Opening Balance', s.openingBalance, { accent: '#64748b', sub: 'Carried forward' }),
@@ -190,6 +190,6 @@ export function txnRow(t, onclick) {
   const sub = t.type === 'income' ? `${t.source || 'Income'} · ${t.paymentMethod}` : t.type === 'transfer' ? `${t.paymentMethod} → ${t.toPaymentMethod}` : t.type === 'refund' ? `Refund · ${t.category}${t.subCategory ? ' › ' + t.subCategory : ''}` : `${t.category}${t.subCategory ? ' › ' + t.subCategory : ''} · ${payLabel(t)}`;
   return h('button', { class: 'item', onclick },
     h('span', { class: 'avatar', style: t.categoryColor ? { background: t.categoryColor + '26' } : null }, icon),
-    h('div', { class: 'grow' }, h('div', { class: 't' }, title), h('div', { class: 's' }, `${fdateShort(t.date)} · ${sub}`)),
+    h('div', { class: 'grow' }, h('div', { class: 't' }, title, t.recurring?.label ? h('span', { class: 'chip billed', style: { marginLeft: '6px' } }, t.recurring.label) : null), h('div', { class: 's' }, `${fdateShort(t.date)} · ${sub}`)),
     h('div', { class: 'right' }, h('div', { class: 'amt t ' + color }, sign + fmt(t.amountPaise)), t.status && t.cardName ? chip(cap(t.status), t.status) : null));
 }

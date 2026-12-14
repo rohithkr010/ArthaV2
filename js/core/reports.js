@@ -4,6 +4,7 @@ import { TX } from './snapshot.js';
 import { spendEntries, cashEvents, openingCashAt, statements, balances, budgetLines, filterMatches, filterIsEmpty, NO_FILTER } from './ledger.js';
 import { accountBalances } from './accounts.js';
 import { sumBy, sortBy, groupBy, round1 } from './util.js';
+import { recurringInfo, seriesStatus, datesBetween, paidByDate, indexOfDate, totalOf, installmentLabel } from './recurring.js';
 
 export function buckets(from, to, granularity) {
   const res = []; let cur = from;
@@ -11,7 +12,7 @@ export function buckets(from, to, granularity) {
     let end, label;
     switch (granularity) {
       case 'day': end = cur; label = D.fmt(cur, 'dd/MMM/yyyy'); break;
-      case 'week': end = D.addDays(D.mondayOf(cur), 6); label = 'Week of ' + D.fmt(D.mondayOf(cur), 'dd/MMM'); break;
+      case 'week': end = D.weekEndOf(cur); label = 'Week of ' + D.fmt(D.weekStartOf(cur), 'dd/MMM'); break;
       case 'year': end = D.iso(D.parse(cur).y, 12, 31); label = String(D.parse(cur).y); break;
       default: end = D.endOfMonth(cur); label = D.fmt(cur, 'MMM yyyy');
     }
@@ -47,7 +48,11 @@ export function buildReport(s, from, to, filter = NO_FILTER, today, granularity 
   const monthFrom = D.parseMonth(month), monthTo = D.endOfMonth(monthFrom);
   const overallB = s.budgets.find((b) => b.month === month && b.scope === 'overall');
   const budgetMonth = overallB ? overallB.amountPaise : null;
-  const monthSpend = allSpend.filter((e) => e.date >= monthFrom && e.date <= monthTo);
+  // BUDGET CUTOFF. A budget is a monthly figure, so a short report (a day, a week, a custom range up to a month) measures it MONTH-TO-DATE as of the report's last day:
+  // spending after that day is excluded, and spending earlier in the month counts too (not only the report's own days). A week that crosses a month gets one period per
+  // month (budgetPeriods). Longer ranges and whole months are unchanged (the whole month of the last day). Live budgets and the dashboard are never affected.
+  const shortRange = D.diffDays(to, from) <= 30, budgetCutoff = shortRange && to < monthTo ? to : monthTo;
+  const monthSpend = allSpend.filter((e) => e.date >= monthFrom && e.date <= budgetCutoff);
   const overallActual = budgetMonth == null ? null : sumBy(monthSpend, (e) => (e.isRefund ? -e.amountPaise : e.amountPaise));
 
   let availAtTo = closingAtTo - bal.currentMonthDuesPaise - bal.overdueDuesPaise;
@@ -105,7 +110,8 @@ export function buildReport(s, from, to, filter = NO_FILTER, today, granularity 
     const sv = stmtOfTxn.get(t.id);
     const status = t.type === TX.income ? 'Received' : t.type === TX.transfer ? 'Transferred' : (t.type === TX.expense && !sv) ? 'Paid' : (t.type === TX.refund && !sv) ? 'Refunded'
       : sv.status[0].toUpperCase() + sv.status.slice(1) + (sv.basis === 'estimated' ? ' (estimated)' : '');
-    txRows.push({ id: t.id, date: t.date, type: t.type, category: s.catName(origin.categoryId), subCategory: s.subName(origin.subCategoryId), description: t.description,
+    const rinfo = recurringInfo(s.recurring, t);
+    txRows.push({ recurringSeries: rinfo?.series ?? '', recurringLabel: rinfo?.label ?? '', id: t.id, date: t.date, type: t.type, category: s.catName(origin.categoryId), subCategory: s.subName(origin.subCategoryId), description: t.description,
       paymentMethod: t.type === TX.income ? s.pmName(t.paymentMethodId) : s.pmName(pmId), paymentChannel: t.type === TX.income ? s.pmName(t.paymentMethodId) : s.pmName(pmId), fundingSource, creditCard: card, amountPaise: t.amountPaise, linkedTxnId: t.linkedTxnId ?? null,
       statementDate: sv?.statementDate ?? null, dueDate: sv?.dueDate ?? null, paymentStatus: status, notes: t.notes ?? '' });
   }
@@ -127,6 +133,24 @@ export function buildReport(s, from, to, filter = NO_FILTER, today, granularity 
     return { id: p.id, date: p.paymentDate, card: s.cardById.get(p.cardId)?.name ?? '', statementDate: v?.statementDate ?? null, dueDate: v?.dueDate ?? null, amountPaise: p.amountPaise, fromAccount: s.pmName(p.fromPaymentMethodId), notes: p.notes ?? '' };
   });
 
+  // ---- recurring series: what was paid in this period, what is still scheduled but unpaid in it, and (for a finite series) the overall paid / pending count.
+  //      Purely informational: posted payments are already ordinary transactions in every total above, and unpaid occurrences are never counted as expenses. ----
+  const wantsSeries = (t) => (filter.categoryId == null || t.categoryId === filter.categoryId) && (filter.subCategoryId == null || t.subCategoryId === filter.subCategoryId) && (filter.paymentMethodId == null || t.paymentMethodId === filter.paymentMethodId);
+  const recurring = [];
+  for (const t of s.recurring.filter(wantsSeries)) {
+    const st = seriesStatus(t, s.txns), byDate = paidByDate(t, s.txns), total = totalOf(t), skipped = new Set((t.skipped || []).map((x) => x.date));
+    const paidRows = []; for (const [date, tx] of byDate) { if (tx.date >= from && tx.date <= to) paidRows.push({ txnId: tx.id, date: tx.date, scheduledDate: date, amountPaise: tx.amountPaise, label: installmentLabel(t, tx, total), linked: indexOfDate(t, date) >= 0 }); }
+    const pendingRows = datesBetween(t, from, to).filter((date) => !byDate.has(date)).map((date) => ({ date, status: skipped.has(date) ? 'skipped' : 'pending', amountPaise: t.amountPaise, index: indexOfDate(t, date), label: t.isEmi && total != null ? ('EMI ' + (indexOfDate(t, date) + 1) + '/' + total) : '' }));
+    if (!paidRows.length && !pendingRows.length) continue;
+    recurring.push({ id: t.id, name: t.name, type: t.type, isEmi: !!t.isEmi, frequency: t.frequency, amountPaise: t.amountPaise, startDate: t.startDate, endDate: t.endDate ?? null, active: t.active,
+      paid: sortBy(paidRows, (x) => x.date), pending: sortBy(pendingRows, (x) => x.date), summary: { total: st.total, paid: st.paid, pending: st.pending, completed: st.completed, openEnded: st.openEnded, unlinked: st.unlinked.length } });
+  }
+
+  const budgetPeriods = () => {
+    const first = D.monthKey(from), periods = [];
+    if (shortRange && first !== month) periods.push({ month: first, from: D.parseMonth(first), asOf: to < D.endOfMonth(D.parseMonth(first)) ? to : D.endOfMonth(D.parseMonth(first)), lines: budgetLines(s, first, D.endOfMonth(D.parseMonth(first))) });
+    periods.push({ month, from: monthFrom, asOf: budgetCutoff, lines: budgetLines(s, month, budgetCutoff) }); return periods;
+  };
   const nextEnd = D.endOfMonth(D.addMonths(monthFrom, 1));
   const relevant = stmts.filter((v) => (filter.cardId == null || v.cardId === filter.cardId)
     && ((v.statementDate >= from && v.statementDate <= to) || (v.dueDate >= from && v.dueDate <= nextEnd) || (v.outstandingAsOf(D.endOfMonth(to)) > 0 && v.dueDate < from)));
@@ -155,5 +179,5 @@ export function buildReport(s, from, to, filter = NO_FILTER, today, granularity 
   if (filter.cardId != null) ft.push('Credit card: ' + (s.cardById.get(filter.cardId)?.name ?? '?'));
 
   return { from, to, generatedOn: today, filter, filterText: ft.length ? ft.join('; ') : 'None', granularity, summary, balance: bal, categories: cats, subCategories: subs, methods, fundingSources, accounts: accountBalances(s, to > today ? today : to, { from }),
-    transactions: txRows, incomes, refunds: refundRows, cardPayments: payRows, statements: relevant, budgets: budgetLines(s, month), cashFlow: cash, trend };
+    transactions: txRows, recurring: sortBy(recurring, (r) => r.name), incomes, refunds: refundRows, cardPayments: payRows, statements: relevant, budgets: budgetLines(s, month, budgetCutoff), budgetAsOf: budgetCutoff, budgetPeriods: budgetPeriods(), cashFlow: cash, trend };
 }

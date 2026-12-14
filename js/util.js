@@ -8,7 +8,11 @@ export function h(tag, attrs, ...kids) {
     else if (k === 'style' && typeof v === 'object') Object.assign(el.style, v);
     else if (k === 'style') el.style.cssText = v;
     else if (k === 'dataset') Object.assign(el.dataset, v);
-    else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2).toLowerCase(), v);
+    else if (k.startsWith('on') && typeof v === 'function') {
+      // event.currentTarget becomes null once dispatch has finished, so an async handler that does `await ...; e.currentTarget.disabled = false` in its catch block
+      // used to throw and leave its button disabled forever after a failed save. Pin it to this element for the lifetime of the event object.
+      el.addEventListener(k.slice(2).toLowerCase(), function (e) { try { Object.defineProperty(e, 'currentTarget', { value: el, configurable: true }); } catch { /* read-only event */ } return v.call(this, e); });
+    }
     else if (k === 'value' || k === 'checked' || k === 'disabled' || k === 'selected') el[k] = v;
     else el.setAttribute(k, v === true ? '' : v);
   }
@@ -56,7 +60,8 @@ export const monthName = (m) => { const [y, mo] = m.split('-').map(Number); retu
 export const fdate = (s) => { if (!s) return ''; const [y, m, d] = s.split('-').map(Number); return `${pad(d)}/${MON[m - 1]}/${y}`; };
 export const fdateShort = (s) => { if (!s) return ''; const [, m, d] = s.split('-').map(Number); return `${pad(d)}/${MON[m - 1]}`; };
 export const weekday = (s) => ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][parseYmd(s).getDay()];
-export const mondayOf = (s) => { const d = parseYmd(s); d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); return ymd(d); };
+export const weekStartOf = (s) => { const d = parseYmd(s); d.setDate(d.getDate() - d.getDay()); return ymd(d); };   // Sunday (same rule as core/dates.js)
+export const weekEndOf = (s) => addDays(weekStartOf(s), 6);
 export const cap = (s) => s ? s[0].toUpperCase() + s.slice(1) : s;
 export const uuid = () => crypto.randomUUID ? crypto.randomUUID() : 'id-' + Date.now() + '-' + Math.random().toString(16).slice(2);
 

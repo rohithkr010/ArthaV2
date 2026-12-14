@@ -54,6 +54,7 @@ export async function render(root) {
       h('div', { class: 'small' }, ctx.auth.rec?.pinLength ? ('\u2705 Automatic PIN sign-in is on (' + ctx.auth.rec.pinLength + ' digits).') : '\u2139\uFE0F Automatic PIN sign-in is off until you sign in once with the \u2713 button (biometric unlock does not count)'), field('Lock after inactivity / when away for', timeout), h('div', { class: 'row wrap' }, h('button', { class: 'btn', onclick: lockNow }, '🔒 Lock now'), h('button', { class: 'btn', onclick: changePin }, 'Change PIN')),
       h('h3', null, 'Biometric unlock'), bioBox),
     encryptionSection(section),
+    notificationsSection(section),
     section('Opening balance', h('div', { class: 'small muted' }, 'Your opening balance is calculated: it is the total of the opening balances of your bank and cash accounts (plus any legacy funds not yet allocated to an account). Change an account’s opening balance on the Accounts page; every later month then starts from the previous month’s closing balance automatically.'),
       h('div', { class: 'form-grid' }, field('Total opening balance (calculated)', h('input', { type: 'text', value: fmt(ob.amountPaise), readonly: true, 'aria-readonly': 'true' })), field('Effective from', eff)),
       ob.legacyPaise ? h('div', { class: 'small muted' }, fmt(ob.legacyPaise) + ' of this is legacy opening funds not yet allocated to an account (see Unassigned on the Accounts page).') : null,
@@ -150,4 +151,16 @@ function encryptionSection(section) {
       h('button', { class: 'btn', onclick: openRegenerateRecovery }, '\uD83D\uDD11 Create a new recovery code'));
   } else box.append(h('div', { class: 'alert warn' }, 'Your stored data is not encrypted. Anyone who can read this browser\u2019s storage could read it.'), h('button', { class: 'btn primary', onclick: () => openEnableEncryption(() => location.reload()) }, '\uD83D\uDD12 Encrypt my data'));
   return section('Data encryption', box);
+}
+
+/** Notifications: the "series fully paid" alert (in the app, and as a system notification if the browser allows). */
+function notificationsSection(section) {
+  const on = h('input', { type: 'checkbox', checked: state.meta.settings.notifications?.recurringComplete !== false, 'aria-label': 'Tell me when a recurring series is fully paid' });
+  const perm = h('div', { class: 'small muted' }), ask = h('button', { class: 'btn', type: 'button' }, 'Allow system notifications');
+  const supported = typeof Notification !== 'undefined';
+  const paint = () => { perm.textContent = !supported ? 'This browser cannot show system notifications; you will still see the message inside Artha.' : Notification.permission === 'granted' ? 'System notifications are allowed.' : Notification.permission === 'denied' ? 'System notifications are blocked for this site in the browser settings.' : 'System notifications are not allowed yet.'; ask.classList.toggle('hidden', !supported || Notification.permission !== 'default'); };
+  on.addEventListener('change', async () => { try { await put('/settings', { notifications: { recurringComplete: on.checked } }); await loadMeta(); toast(on.checked ? 'You will be told when a series is fully paid' : 'Completion alerts are off', 'ok'); } catch (e) { fail(e); } });
+  ask.addEventListener('click', async () => { try { await Notification.requestPermission(); } catch { /* ignore */ } paint(); });
+  paint();
+  return section('Notifications', h('label', { class: 'check' }, on, h('span', null, h('b', null, 'Tell me when a recurring payment series is fully paid'), h('span', { class: 'small muted', style: { display: 'block' } }, 'For EMIs and any series with a start and end date: shown once, right after the save that pays the last installment.'))), perm, ask);
 }

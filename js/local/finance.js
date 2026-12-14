@@ -16,7 +16,7 @@ export const snap = (d) => new Snapshot({
   categories: sortBy(d.categories, (c) => c.sortOrder, (c) => c.name), subCategories: sortBy(d.subCategories, (c) => c.name),
   paymentMethods: sortBy(d.paymentMethods, (p) => p.name), cards: sortBy(d.cards, (c) => c.name), txns: sortBy(d.txns, (t) => t.date, (t) => t.id),
   statementRows: sortBy(d.statementRows, (r) => r.cardId, (r) => r.cycleStart), payments: sortBy(d.payments, (p) => p.paymentDate, (p) => p.id),
-  budgets: d.budgets, opening: d.opening || NO_OPENING,
+  budgets: d.budgets, opening: d.opening || NO_OPENING, recurring: d.recurring,
   settings: { warnPercent: d.settings.warnPercent ?? 80, dueSoonDays: d.settings.dueSoonDays ?? 7 },
 });
 
@@ -166,7 +166,7 @@ function guardBalance(s, d, store, probe, existing, opts) {
   if (!existing) {
     const nid = store.nextId('txns');
     const row = { id: nid, type, date, amountPaise: amount, categoryId: cat, subCategoryId: sub, paymentMethodId: pm, fundingSourceId: funding, toPaymentMethodId: toPm, source, description: desc, notes: notes || null,
-      linkedTxnId: link, billDueDate: billDue, clientRequestId: cr, recurringKey: i.recurringKey || null, createdAt: now(), updatedAt: now() };
+      linkedTxnId: link, billDueDate: billDue, clientRequestId: cr, recurringKey: i.recurringKey || null, recurringIndex: Number.isInteger(i.recurringIndex) ? i.recurringIndex : null, createdAt: now(), updatedAt: now() };
     d.txns.push(row); audit(store, d, 'create', nid, null, row);
     return { id: nid, duplicate: false };
   }
@@ -186,6 +186,7 @@ export function deleteTxn(store, d, id) {
   if (t.type === TX.expense && d.txns.some((x) => x.linkedTxnId === id)) throw fail(409, 'has_refunds', 'This expense has refunds. Delete the refunds first.');
   audit(store, d, 'delete', id, t, null);     // the audit trail keeps the deleted values; the transaction itself leaves every calculation
   d.txns = d.txns.filter((x) => x.id !== id);
+  if (t.recurringKey) { const tpl = d.recurring.find((r) => t.recurringKey.startsWith(r.id + '|')); if (tpl) resyncRecurring(d, tpl); }   // reversal: the installment is unpaid (and due) again
 }
 
 /** Historical UPI / Tap & Pay payments have no funding source. This lets the user resolve one manually; nothing is ever assigned automatically. */
@@ -536,7 +537,7 @@ export function setNotePinned(d, id, pinned) {
 export function deleteNote(d, id) { const k = d.notes.length; d.notes = d.notes.filter((n) => n.id !== id); if (d.notes.length === k) throw fail(404, 'not_found', 'Note not found.'); }
 
 // ---------- recurring transaction templates ----------
-import { FREQUENCIES, occurrenceDate, nextDateOf, occurrenceKey } from '../core/recurring.js';
+import { FREQUENCIES, occurrenceDate, nextDateOf, occurrenceKey, indexOfDate, paidByDate, seriesStatus, firstOpenIndex, installmentLabel } from '../core/recurring.js';
 
 const templateTxn = (t, date, over = {}) => ({
   type: t.type, date, amountPaise: t.amountPaise, categoryId: t.categoryId, subCategoryId: t.subCategoryId, paymentMethodId: t.paymentMethodId, fundingSourceId: t.fundingSourceId,
@@ -547,6 +548,14 @@ function dryRun(d, input) {
   const copy = JSON.parse(JSON.stringify(d)); let n = 1_000_000_000;
   saveTxn({ nextId: () => ++n }, copy, null, { ...input, clientRequestId: undefined, recurringKey: undefined }, { skipBalanceCheck: true });   // a template is valid whatever the balance is today; the balance is checked when an occurrence is recorded
 }
+/** Moves the reminder to the first occurrence that is neither paid nor skipped, derived from the transactions that exist NOW (so a deleted payment makes its installment due again). */
+export function resyncRecurring(d, t) {
+  t.nextIndex = firstOpenIndex(t, d.txns);
+  const st = seriesStatus(t, d.txns);
+  if (!nextDateOf(t)) { if (t.active) { t.active = false; t.endedAuto = true; } } else if (t.endedAuto) { t.active = true; t.endedAuto = false; }
+  if (t.endDate && !st.completed) t.completionNotified = false;       // a payment was reversed or the schedule grew: finishing it again will be announced again
+  return st;
+}
 export function saveRecurring(store, d, id, i) {
   const name = text(i.name, 'Name', 80, true);
   if (!['income', 'expense', 'transfer'].includes(i.type)) throw bad('Choose income, expense or transfer.');
@@ -555,44 +564,98 @@ export function saveRecurring(store, d, id, i) {
   if (end && end < start) throw bad('The end date cannot be before the start date.');
   const t = { name, type: i.type, amountPaise: amountOf(i.amountPaise), categoryId: idOrNull(i.categoryId), subCategoryId: idOrNull(i.subCategoryId), paymentMethodId: idOrNull(i.paymentMethodId),
     fundingSourceId: idOrNull(i.fundingSourceId), toPaymentMethodId: idOrNull(i.toPaymentMethodId), source: i.type === 'income' ? text(i.source || name, 'Income source', 100, true) : null,
-    description: text(i.description, 'Description', 200), notes: text(i.notes, 'Notes', 1000), frequency: i.frequency, startDate: start, endDate: end, reminder: i.reminder !== false, active: i.active !== false };
+    description: text(i.description, 'Description', 200), notes: text(i.notes, 'Notes', 1000), frequency: i.frequency, startDate: start, endDate: end, reminder: i.reminder !== false, active: i.active !== false,
+    isEmi: i.type === 'expense' && !!i.isEmi };
   dryRun(d, templateTxn(t, start));
   if (id == null) {
     const nid = store.nextId('recurring');
-    d.recurring.push({ id: nid, ...t, nextIndex: 0, lastRecordedDate: null, skipped: [], createdAt: now(), updatedAt: now() });
+    d.recurring.push({ id: nid, ...t, nextIndex: 0, lastRecordedDate: null, skipped: [], completionNotified: false, endedAuto: false, createdAt: now(), updatedAt: now() });
     return nid;
   }
   const cur = d.recurring.find((x) => x.id === id); if (!cur) throw fail(404, 'not_found', 'Recurring transaction not found.');
-  const reschedule = cur.startDate !== start || cur.frequency !== t.frequency;
+  const recorded = [...paidByDate(cur, d.txns).keys()];
+  if (recorded.length && (cur.startDate !== start || cur.frequency !== t.frequency)) throw bad('This series already has recorded payments, so its start date and repeat cannot be changed (they would no longer match the payments). You can still change the end date, amount and details; to use a different schedule, create a new series.', 'schedule_locked');
+  if (end && recorded.some((x) => x > end)) throw bad(`The end date cannot be before the last recorded installment (${D.fmt(recorded.sort().pop())}).`, 'end_before_paid');
   Object.assign(cur, t, { updatedAt: now() });
-  if (reschedule) { let n = 0; while (cur.lastRecordedDate && occurrenceDate(start, t.frequency, n) <= cur.lastRecordedDate && n < 100000) n++; cur.nextIndex = n; }
+  resyncRecurring(d, cur);
   return id;
 }
 export function deleteRecurring(d, id) { const k = d.recurring.length; d.recurring = d.recurring.filter((r) => r.id !== id); if (d.recurring.length === k) throw fail(404, 'not_found', 'Recurring transaction not found.'); }
 
-/** Records the next scheduled occurrence as a real transaction (explicitly requested by the user), optionally with changes, and moves the schedule on. */
+/**
+ * Records one scheduled occurrence as a real transaction (explicitly requested by the user), optionally with changes. By default the next unpaid occurrence; `occurrenceDate`
+ * names any scheduled occurrence (a skipped or late one). The transaction is linked to its SCHEDULED date, not the day it was recorded. Recording the same occurrence twice is refused.
+ * Returns { id, completion } where completion is set only when THIS save paid the last unpaid occurrence of a finite series (and only once).
+ */
 export function recordRecurring(store, d, id, over = {}) {
   const t = d.recurring.find((x) => x.id === id); if (!t) throw fail(404, 'not_found', 'Recurring transaction not found.');
-  const scheduled = nextDateOf(t); if (!scheduled) throw bad('This recurring transaction has ended.');
-  const key = occurrenceKey(t, scheduled);
-  if (d.txns.some((x) => x.recurringKey === key)) throw fail(409, 'duplicate', `The occurrence on ${D.fmt(scheduled)} has already been recorded.`);   // duplicate protection
-  const input = templateTxn(t, over.date || scheduled, Object.fromEntries(Object.entries(over).filter(([k]) => k !== 'date' && over[k] !== undefined)));
-  const res = saveTxn(store, d, null, { ...input, recurringKey: key });
-  t.nextIndex = (t.nextIndex ?? 0) + 1; t.lastRecordedDate = scheduled; t.updatedAt = now();
-  if (!nextDateOf(t)) t.active = false;
-  return res;
+  const occurrence = over.occurrenceDate || nextDateOf(t); if (!occurrence) throw bad('This recurring transaction has ended.');
+  const index = indexOfDate(t, occurrence); if (index < 0 || (t.endDate && occurrence > t.endDate)) throw bad('That date is not one of this series\u2019 scheduled dates.');
+  const key = occurrenceKey(t, occurrence);
+  if (d.txns.some((x) => x.recurringKey === key)) throw fail(409, 'duplicate', `The occurrence on ${D.fmt(occurrence)} has already been recorded.`);   // duplicate protection
+  const input = templateTxn(t, over.date || occurrence, Object.fromEntries(Object.entries(over).filter(([k]) => k !== 'date' && k !== 'occurrenceDate' && over[k] !== undefined)));
+  const res = saveTxn(store, d, null, { ...input, recurringKey: key, recurringIndex: index });
+  t.skipped = (t.skipped || []).filter((x) => x.date !== occurrence); t.lastRecordedDate = !t.lastRecordedDate || occurrence > t.lastRecordedDate ? occurrence : t.lastRecordedDate; t.updatedAt = now();
+  const st = resyncRecurring(d, t); let completion = null;
+  if (st.completed && !t.completionNotified) { t.completionNotified = true; completion = { id: t.id, name: t.name, paid: st.paid, total: st.total }; }
+  return { ...res, completion, label: installmentLabel(t, { recurringKey: key, recurringIndex: index }, st.total) };
 }
-export function skipRecurring(d, id) {
+export function skipRecurring(d, id, i = {}) {
   const t = d.recurring.find((x) => x.id === id); if (!t) throw fail(404, 'not_found', 'Recurring transaction not found.');
-  const scheduled = nextDateOf(t); if (!scheduled) throw bad('This recurring transaction has ended.');
-  t.skipped = [...(t.skipped || []), { date: scheduled, at: now() }]; t.nextIndex = (t.nextIndex ?? 0) + 1; t.updatedAt = now();
-  if (!nextDateOf(t)) t.active = false;
+  const occurrence = i.occurrenceDate || nextDateOf(t); if (!occurrence) throw bad('This recurring transaction has ended.');
+  if (indexOfDate(t, occurrence) < 0) throw bad('That date is not one of this series\u2019 scheduled dates.');
+  if (d.txns.some((x) => x.recurringKey === occurrenceKey(t, occurrence))) throw bad('That occurrence has already been paid.');
+  if (!(t.skipped || []).some((x) => x.date === occurrence)) t.skipped = [...(t.skipped || []), { date: occurrence, at: now() }];
+  t.updatedAt = now(); resyncRecurring(d, t);
 }
-
 // ---------- dashboard layout ----------
 export const DASH_SECTIONS = ['quick', 'reminders', 'todoReminders', 'recurring', 'backup', 'summary', 'accounts', 'breakdown', 'spend', 'daily', 'budget', 'cards', 'todos', 'notes', 'recent'];
 export function saveDashboardPrefs(d, prefs) {
   const known = new Set(DASH_SECTIONS), clean = (a) => [...new Set((Array.isArray(a) ? a : []).filter((x) => known.has(x)))];
   if (prefs == null) { delete d.settings.dashboard; return; }                         // restore defaults
   d.settings.dashboard = { order: clean(prefs.order), hidden: clean(prefs.hidden) };
+}
+
+// ---------- what-if planner (drafts live apart from the ledger: they never post, and nothing in the ledger reads them) ----------
+import { startingBalances, planTotals, PLAN_SOURCES } from '../core/planner.js';
+const planOf = (d, id) => { const p = d.plans.find((x) => x.id === id); if (!p) throw fail(404, 'not_found', 'Draft not found.'); return p; };
+export const planOut = (p) => ({ ...p, totals: planTotals(p), sourceLabel: PLAN_SOURCES[p.source] });
+/** Creates a draft. The starting balance must be chosen explicitly (no default) and is frozen here with its source and the time it was read. */
+export function createPlan(store, d, i, today, nowIso) {
+  const name = text(i.name, 'Draft name', 80, true);
+  if (!PLAN_SOURCES[i.source]) throw bad('Choose the starting balance: Current Available Balance or Estimated Future Balance.', 'choose_source');
+  const b = startingBalances(snap(d), today), startingPaise = i.source === 'future' ? b.futurePaise : b.availablePaise;
+  const id = store.nextId('plans');
+  d.plans.push({ id, name, source: i.source, startingPaise, asOf: nowIso, month: b.month, items: [], nextItemId: 1, createdAt: nowIso, updatedAt: nowIso });
+  return id;
+}
+export function renamePlan(d, id, i, nowIso) { const p = planOf(d, id); p.name = text(i.name, 'Draft name', 80, true); p.updatedAt = nowIso; }
+export function deletePlan(d, id) { planOf(d, id); d.plans = d.plans.filter((p) => p.id !== id); }
+/** A planned item: label, a positive amount, an optional date. Undated items count in the totals too. */
+export function savePlanItem(d, planId, itemId, i, nowIso) {
+  const p = planOf(d, planId);
+  if (!['income', 'expense'].includes(i.type)) throw bad('Choose planned income or planned expense.');
+  const label = text(i.label, 'Label', 100, true), amount = amountOf(i.amountPaise, 'Amount'), date = i.date ? parseDate(i.date, 'Date') : null;
+  if (itemId == null) { const id = p.nextItemId++; p.items.push({ id, type: i.type, label, amountPaise: amount, date }); p.updatedAt = nowIso; return id; }
+  const it = p.items.find((x) => x.id === itemId); if (!it) throw fail(404, 'not_found', 'Planned item not found.');
+  Object.assign(it, { type: i.type, label, amountPaise: amount, date }); p.updatedAt = nowIso; return itemId;
+}
+export function deletePlanItem(d, planId, itemId, nowIso) { const p = planOf(d, planId); const n = p.items.length; p.items = p.items.filter((x) => x.id !== itemId); if (p.items.length === n) throw fail(404, 'not_found', 'Planned item not found.'); p.updatedAt = nowIso; }
+export const planDraft = (d, id) => planOut(planOf(d, id));
+
+// ---------- automatic monthly budget split: the preview is pure; applying writes ordinary category / sub-category budgets, all or nothing ----------
+import { previewSplit } from '../core/budgetsplit.js';
+/** Applies a previewed split. Existing budgets that would change are never overwritten silently: the caller must pass confirmOverwrite. */
+export function applyBudgetSplit(store, d, input, today) {
+  const p = previewSplit(snap(d), input.month, today, input);
+  if (p.status !== 'ok') throw bad(p.errors[0] || 'This split cannot be applied.', 'split_' + p.status);
+  if (p.conflicts.length && !input.confirmOverwrite) throw bad(`This would change ${p.conflicts.length} existing budget${p.conflicts.length === 1 ? '' : 's'} (${p.conflicts.map((c) => c.name).join(', ')}). Confirm to replace ${p.conflicts.length === 1 ? 'it' : 'them'}.`, 'confirm_overwrite');
+  const r = { created: 0, updated: 0, unchanged: 0, skippedZero: 0 };
+  for (const b of p.buckets) for (const it of b.items) {
+    if (it.skip) { r.skippedZero++; continue; }
+    if (it.change === 'same') { r.unchanged++; continue; }
+    saveBudget(store, d, { month: p.month, scope: it.scope, categoryId: it.scope === 'category' ? it.id : null, subCategoryId: it.scope === 'subcategory' ? it.id : null, amountPaise: it.targetPaise });
+    if (it.change === 'new') r.created++; else r.updated++;
+  }
+  return r;
 }

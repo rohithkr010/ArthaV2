@@ -5,6 +5,12 @@ export const state = { meta: null, today: null, month: null, user: null };
 const listeners = new Set();
 export const onMetaChange = (f) => { listeners.add(f); return () => listeners.delete(f); };
 
+/** Runs fn after every meta reload for as long as `el` is on screen (and stops by itself once it has been removed): lets mounted dropdowns pick up new cards / accounts in place. */
+export function onMetaWhileMounted(el, fn) {
+  let seen = false; const off = onMetaChange(() => { if (el.isConnected) { seen = true; fn(); } else if (seen) off(); });
+  return off;
+}
+
 export async function loadMeta() {
   state.meta = await get('/bootstrap');
   state.today = state.meta.today; state.user = state.meta.user;

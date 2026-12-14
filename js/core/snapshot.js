@@ -13,7 +13,7 @@ export class Snapshot {
   constructor(d) {
     this.categories = d.categories || []; this.subCategories = d.subCategories || []; this.paymentMethods = d.paymentMethods || [];
     this.cards = d.cards || []; this.txns = d.txns || []; this.statementRows = d.statementRows || []; this.payments = d.payments || [];
-    this.budgets = d.budgets || []; this.opening = d.opening || NO_OPENING;
+    this.budgets = d.budgets || []; this.opening = d.opening || NO_OPENING; this.recurring = d.recurring || [];
     // The opening balance has ONE source of truth: what each bank / cash account started with, plus genuine legacy funds that were never allocated to an account.
     // (The old single 'overall opening balance' is no longer stored or edited; it is always this sum.)
     this.legacyOpeningPaise = this.opening.legacyPaise || 0;

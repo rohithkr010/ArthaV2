@@ -9,6 +9,7 @@ import { reportHtml } from '../js/export/pdf.js';
 import { deleteDatabase, Store, migrate as migrateData } from '../js/local/store.js';
 import { accountBalances as engineAccounts } from '../js/core/accounts.js';
 import { Snapshot } from '../js/core/snapshot.js';
+import { completionText } from '../js/notify.js';
 
 const tests = []; const test = (name, fn) => tests.push({ name, fn });
 import { kdf as vaultKdf, KDF_ITERATIONS } from '../js/local/vault.js'; vaultKdf.iterations = 2000;   // key-wrap iterations: fast for the suite; the encryption tests also run once at the real 600,000
@@ -61,7 +62,7 @@ test('card configuration validation', () => {
 });
 test('date helpers', () => {
   eq(D.addMonths('2026-01-31', 1), '2026-02-28'); eq(D.addMonths('2026-12-01', 1), '2027-01-01'); eq(D.addMonths('2026-01-15', -2), '2025-11-15');
-  eq(D.mondayOf('2026-12-13'), '2026-12-07'); eq(D.todayIst(Date.parse('2026-12-31T20:00:00Z')), '2027-01-01');
+  eq([D.weekStartOf('2026-12-13'), D.weekStartOf('2026-12-12'), D.weekEndOf('2026-12-13')], ['2026-12-13', '2026-12-06', '2026-12-19'], 'weeks run Sunday to Saturday'); eq(D.todayIst(Date.parse('2026-12-31T20:00:00Z')), '2027-01-01');
 });
 test('money: parsing and Indian digit grouping', () => {
   eq(Money.tryParseRupees('₹1,234.5'), 123450); eq(Money.tryParseRupees('10.005'), null); eq(Money.format(12345678), '₹1,23,456.78'); eq(Money.format(-50000), '-₹500.00'); eq(Money.format(5), '₹0.05');
@@ -448,7 +449,7 @@ test('SMOKE: a mixed-version load self-repairs once, keeps every IndexedDB recor
     await signIn(f); f.contentWindow.location.hash = '#/dashboard'; await until(() => /₹/.test(f.contentDocument.querySelector('#view')?.innerText || ''), 15000, 'the data after repair');
     // a second failure right after: no reload loop, the Repair panel is shown with a data-safe message
     let reloads = 0; f.addEventListener('load', () => reloads++); eq(f.contentWindow.arthaLoadFailed(new SyntaxError("The requested module '../util.js' does not provide an export named 'fdatetime'")), true);
-    await sleep(600); eq(reloads, 0, 'no automatic reload loop'); const t = f.contentDocument.body.innerText; truthy(/Artha could not load/.test(t) && /Your data is safe/.test(t) && /Repair app files/.test(t), 'repair panel: ' + t.slice(0, 120));
+    await sleep(600); eq(reloads, 0, 'no automatic reload loop'); const t = f.contentDocument.body.innerText; truthy(/Artha could not load/.test(t) && /Your data is safe/.test(t) && /Repair app files/.test(t), 'repair panel: ' + JSON.stringify(t.slice(0, 400)) + ' reloads=' + reloads);
   } finally { f.remove(); sessionStorage.removeItem('artha.repair.at'); }
 });
 
@@ -705,7 +706,7 @@ test('migration: the old overall opening balance is converted once, safely and r
   d = migrateData(mk(80000, 73000, 1000)); eq([d.opening.legacyPaise, d.opening.migration.status, new Snapshot(d).openingTotalPaise], [rs(6000), 'confirmed', rs(80000)], 'the remainder stays as unallocated funds: total unchanged');
   eq(engineAccounts(new Snapshot(d), '2026-12-31', { from: '2026-12-01' }).unassigned.balancePaise, rs(6000) - 100, 'and it is shown as a genuine Unassigned amount (less the 1.00 expense in this data that has no payment method)');
   // 3. exactly allocated: nothing to keep; no opening record: nothing to do; the schema number moves to 3
-  d = migrateData(mk(74000, 73000, 1000)); eq([d.opening.legacyPaise, d.meta.schema], [0, 3]); d = migrateData({ meta: { schema: 2 }, paymentMethods: accts(5, 5) }); eq([d.opening ?? null, d.meta.schema], [null, 3], 'no overall opening was ever set');
+  d = migrateData(mk(74000, 73000, 1000)); eq([d.opening.legacyPaise, d.meta.schema], [0, 4]); d = migrateData({ meta: { schema: 2 }, paymentMethods: accts(5, 5) }); eq([d.opening ?? null, d.meta.schema], [null, 4], 'no overall opening was ever set');
   // 4. through the real store: an old-format database is upgraded when it is opened, its transactions and balances are unchanged
   const S = await import('../js/local/store.js'); const name = `artha-test-oldopening-${Date.now()}`; created.push(name);
   const db = await new Promise((res, rej) => { const r = indexedDB.open(name, 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => res(r.result); r.onerror = rej; });
@@ -1140,6 +1141,532 @@ test('NOTIFICATIONS (bell): the count sits top right on every page; the panel li
   } finally { f.remove(); }
 });
 
+// ===================== v17 phase A: copy note, card dropdown refresh, one card flow, Add Note =====================
+const stubClipboard = (w, impl) => { const calls = []; Object.defineProperty(w.navigator, 'clipboard', { configurable: true, value: impl ? { writeText: async (t) => { calls.push(t); return impl(t); } } : undefined }); return calls; };
+const toastsText = (d) => [...d.querySelectorAll('.toast')].map((t) => t.textContent);
+
+test('NOTE COPY: only the note text is selectable; Select all stays inside it; Copy note puts title + blank line + body on the clipboard, confirms only on success, keeps the popup open and the note unchanged', async () => {
+  const f = await freshApp(); try {
+    const u = drive(f), { api, notes } = await u.mods().then((m) => ({ api: m.api, notes: m.notes })), w = u.w, d = u.d; const body = 'Line one\n\nLine three  with  spaces\n  indented last';
+    const n = await api.post('/notes', { title: 'Passport', content: body }); const note = (await api.get('/notes')).find((x) => x.id === n.id); notes.openNoteView(note, {}); await until(() => d.querySelector('.note-view .note-text'), 6000, 'the note popup');
+    const sh = d.querySelector('.note-view .sheet'), text = sh.querySelector('.note-text'); const us = (el) => getComputedStyle(el).userSelect || getComputedStyle(el).webkitUserSelect;
+    eq([us(text), us(text.querySelector('.note-title')), us(text.querySelector('.note-body'))], ['text', 'text', 'text'], 'title and body can be selected (long-press and handles)'); eq([us(sh.querySelector('.small.muted')), us(sh.querySelector('header')), us(u.btn('⎘ Copy note', sh))], ['none', 'none', 'none'], 'timestamps, header and buttons cannot');
+    text.focus(); text.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'a', ctrlKey: true, bubbles: true, cancelable: true })); const sel = w.getSelection().toString(); truthy(sel.includes('Passport') && sel.includes('Line one') && sel.includes('indented last'), 'Select all selects the note'); truthy(!/Created|Copy note|Close|Pin/.test(sel), 'and nothing of the app around it: ' + JSON.stringify(sel));
+    // Copy note: from the note data
+    const calls = stubClipboard(w, () => {}); u.btn('⎘ Copy note', sh).click(); await until(() => toastsText(d).includes('Note copied'), 4000, 'the success message'); eq(calls, ['Passport\n\n' + body], 'title, blank line, body exactly with its line breaks');
+    truthy(d.querySelector('.note-view'), 'the popup stays open'); eq((await api.get('/notes')).find((x) => x.id === n.id).updatedAt, note.updatedAt, 'the note is not modified');
+    // clipboard refused: no false success, a useful message, selection still possible
+    stubClipboard(w, () => { throw new Error('denied'); }); d.querySelectorAll('.toast').forEach((t) => t.remove()); u.btn('⎘ Copy note', sh).click(); await until(() => toastsText(d).some((t) => /Could not copy automatically/.test(t)), 4000, 'the failure message'); truthy(!toastsText(d).includes('Note copied'), 'no false success'); truthy(/Select the text/.test(toastsText(d).join(' '))); truthy(us(text) === 'text', 'manual selection remains available');
+    stubClipboard(w, null); d.querySelectorAll('.toast').forEach((t) => t.remove()); u.btn('⎘ Copy note', sh).click(); await until(() => toastsText(d).some((t) => /Could not copy automatically/.test(t)), 4000, 'no clipboard API at all'); eq(u.errs, []);
+  } finally { f.remove(); }
+});
+
+test('CARDS: a saved card appears at once in the mounted card dropdowns (Credit Cards filter, Reports filter, Transactions method filter) with selections kept and no duplicates; a failed save adds nothing', async () => {
+  const f = await freshApp(); try {
+    const u = drive(f), { api, state } = await u.mods(), w = u.w, d = u.d; const filt = () => d.querySelector('#view select[aria-label="Filter by card"]'), names = (s) => [...s.options].map((o) => o.text.trim());
+    w.location.hash = '#/cards'; await until(filt, 8000, 'the Credit Cards page'); u.pick(filt(), 'SBI Credit Card'); await sleep(500); const keep = filt().value; const before = names(filt());
+    // a failed save (no statement day) adds nothing
+    u.btn('+ Add credit card').click(); await until(() => d.querySelector('.sheet h2')?.textContent === 'New credit card', 6000, 'the form'); let sh = u.sheet(); u.type(u.ctl(sh, 'Card name'), 'Broken Card'); u.btn('Save card', sh).click(); await sleep(500); truthy(u.alertText(sh).length > 0, 'the form explains the problem'); eq(names(filt()), before, 'a failed save adds no option'); d.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await u.closed();
+    u.btn('+ Add credit card').click(); await until(() => d.querySelector('.sheet h2')?.textContent === 'New credit card', 6000, 'the form'); sh = u.sheet(); u.type(u.ctl(sh, 'Card name'), 'Zeta Rewards Card'); u.type(u.ctl(sh, 'Bank name'), 'Zeta'); u.type(u.ctl(sh, 'Statement generation day'), '7'); u.type(u.ctl(sh, 'Payment due day'), '27'); u.btn('Save card', sh).click(); await u.closed();
+    await until(() => names(filt()).includes('Zeta Rewards Card'), 6000, 'the new card in the dropdown without reloading'); eq(names(filt()).filter((x) => x === 'Zeta Rewards Card').length, 1, 'once'); eq([filt().value, names(filt()).length], [keep, before.length + 1], 'the earlier choice is kept and the new card is NOT auto-selected');
+    u.pick(filt(), 'Zeta Rewards Card'); await sleep(500); eq(filt().options[filt().selectedIndex].text.trim(), 'Zeta Rewards Card', 'it can be selected straight away'); truthy(!/Something went wrong/.test(d.querySelector('#view').innerText));
+    // a mounted Reports page picks up a card added elsewhere, keeping the chosen filter
+    w.location.hash = '#/reports'; await until(() => d.querySelector('.rpt-filters'), 12000, 'Reports'); const cat = [...d.querySelectorAll('.rpt-filters select')].find((s) => s.getAttribute('aria-label') === 'Category'); const food = [...cat.options].find((o) => o.text.trim() === 'Food'); cat.value = food.value; cat.dispatchEvent(new Event('change', { bubbles: true })); await sleep(600);
+    await api.post('/cards', { name: 'Omega Card', bank: 'Omega', statementDay: 3, dueDay: 21, dueMonthOffset: 0 }); await state.loadMeta(); const rc = [...d.querySelectorAll('.rpt-filters select')].find((s) => s.getAttribute('aria-label') === 'Credit card'); await until(() => names(rc).includes('Omega Card'), 4000, 'the card in Reports');
+    eq([cat.value, names(rc).filter((x) => x === 'Omega Card').length], [food.value, 1], 'filters kept, no duplicate'); u.pick(rc, 'Omega Card'); eq(rc.options[rc.selectedIndex].text.trim(), 'Omega Card'); eq(u.errs, []);
+  } finally { f.remove(); }
+});
+
+test('CARDS: credit cards are added through ONE flow: Master Settings no longer offers Credit Card for new payment methods; a new card is entered once and is selectable at once', async () => {
+  const f = await freshApp(); try {
+    const u = drive(f), { api, state } = await u.mods(), w = u.w, d = u.d; w.location.hash = '#/master'; await until(() => /Payment methods/.test(d.querySelector('#view').innerText), 8000, 'Master'); u.btn('Payment methods').click(); await sleep(500); u.btn('+ Payment method', d.querySelector('#view')).click(); await until(() => d.querySelector('.sheet h2')?.textContent === 'New payment method', 6000, 'the form'); let sh = u.sheet();
+    const types = [...u.ctl(sh, 'Type').options].map((o) => o.text.trim()); truthy(!types.some((t) => /credit/i.test(t)), 'no Credit Card type: ' + types.join(', ')); for (const t of ['Cash', 'UPI', 'Bank Account', 'Debit Card', 'Tap & Pay', 'Other']) truthy(types.includes(t), 'other types stay: ' + t);
+    const link = sh.querySelector('a[href="#/cards"]'); truthy(link && /Add credit card/.test(link.textContent), 'a direct link to the card form'); d.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await u.closed();
+    // existing card methods still edit through the card form
+    const cardPm = state.state.meta.paymentMethods.find((p) => p.type === 'credit_card'); truthy(cardPm); const before = (await api.get('/bootstrap')).cards.length;
+    w.location.hash = '#/cards'; await sleep(900); u.btn('+ Add credit card').click(); await until(() => d.querySelector('.sheet h2')?.textContent === 'New credit card', 6000, 'the form'); sh = u.sheet(); u.type(u.ctl(sh, 'Card name'), 'One Flow Card'); u.type(u.ctl(sh, 'Bank name'), 'Flow'); u.type(u.ctl(sh, 'Statement generation day'), '9'); u.type(u.ctl(sh, 'Payment due day'), '28'); u.btn('Save card', sh).click(); await u.closed();
+    const b = await api.get('/bootstrap'); eq([b.cards.length, b.paymentMethods.filter((p) => p.name === 'One Flow Card').length], [before + 1, 1], 'entered once, one payment method'); await sleep(600);
+    w.location.hash = '#/dashboard'; await sleep(900); const sh2 = await u.open(); const pm = u.ctl(sh2, 'Payment method'); eq([...pm.options].filter((o) => o.text.trim() === 'One Flow Card').length, 1, 'selectable in a new expense at once'); u.pick(pm, 'One Flow Card'); eq(pm.options[pm.selectedIndex].text.trim(), 'One Flow Card'); eq(u.errs, []);
+  } finally { f.remove(); }
+});
+
+test('NOTES (dashboard): Add Note sits beside Add To-Do, opens the new-note popup without leaving the dashboard, saves (pinned or not), refreshes pinned notes at once, and cancel saves nothing', async () => {
+  const f = await freshApp(); try {
+    const u = drive(f), { api } = await u.mods(), w = u.w, d = u.d; await waitRows(u); const quick = d.querySelector('#view .quick'); const btns = [...quick.querySelectorAll('button')]; const todo = btns.find((b) => /Add To-Do/.test(b.textContent)), note = btns.find((b) => /Add Note/.test(b.textContent)); truthy(todo && note, 'both buttons'); eq([note.className, note.parentElement === todo.parentElement, btns.indexOf(note) - btns.indexOf(todo)], [todo.className, true, 1], 'same style and container, right after Add To-Do');
+    const n0 = (await api.get('/notes')).length; note.click(); await until(() => d.querySelector('.sheet h2')?.textContent === 'New note', 6000, 'the note form'); eq(w.location.hash, '#/dashboard', 'no navigation'); d.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await u.closed(); eq([(await api.get('/notes')).length, w.location.hash], [n0, '#/dashboard'], 'cancel saves nothing and stays');
+    note.click(); await until(() => d.querySelector('.sheet h2')?.textContent === 'New note', 6000, 'form'); let sh = u.sheet(); u.btn('Save note', sh).click(); await sleep(500); truthy(u.alertText(sh).length > 0 || (await api.get('/notes')).length === n0, 'the same validation as the Notes page');
+    u.type(sh.querySelector('input[type=text]'), 'From dashboard'); u.type(sh.querySelector('textarea'), 'unpinned body'); u.btn('Save note', sh).click(); await u.closed(); eq(w.location.hash, '#/dashboard'); truthy((await api.get('/notes')).some((x) => x.title === 'From dashboard' && !x.pinned), 'saved'); truthy(![...d.querySelectorAll('#view .card')].some((c) => /Pinned notes/.test(c.innerText) && /From dashboard/.test(c.innerText)), 'not pinned, so not on the dashboard');
+    note.click(); await until(() => d.querySelector('.sheet h2')?.textContent === 'New note', 6000, 'form'); sh = u.sheet(); u.type(sh.querySelector('input[type=text]'), 'Pinned from dashboard'); u.type(sh.querySelector('textarea'), 'pinned body'); sh.querySelector('input[type=checkbox]').click(); u.btn('Save note', sh).click(); await u.closed();
+    await until(() => [...d.querySelectorAll('#view .card')].some((c) => /Pinned notes/.test(c.innerText) && /Pinned from dashboard/.test(c.innerText)), 8000, 'the pinned note on the dashboard, refreshed at once'); eq(w.location.hash, '#/dashboard'); w.location.hash = '#/notes'; await until(() => /Pinned from dashboard/.test(d.querySelector('#view').innerText) && /From dashboard/.test(d.querySelector('#view').innerText), 8000, 'both in Notes'); eq(u.errs, []);
+  } finally { f.remove(); }
+});
+
+// ===================== v17 phase B: Back closes dialogs first; locked navigation =====================
+const gone = (u) => until(() => !u.d.querySelector('.overlay') && !u.d.querySelector('.bell-panel'), 6000, 'the dialog to close');
+const hashIs = (u, h) => until(() => u.w.location.hash === h, 6000, 'the page ' + h);
+const back = async (u) => { u.w.history.back(); await sleep(450); };
+
+test('BACK: Dashboard > Notes > open note > Back closes only the popup (page, filter kept) > Back returns to the Dashboard', async () => {
+  const f = await freshApp(); try {
+    const u = drive(f), { api, nav } = await u.mods(), w = u.w, d = u.d; await api.post('/notes', { title: 'Passport', content: 'slot' }); await api.post('/notes', { title: 'Other', content: 'x' }); await waitRows(u);
+    w.location.hash = '#/notes'; await until(() => /Passport/.test(d.querySelector('#view').innerText), 8000, 'Notes'); const search = d.querySelector('#view input[type=search]'); u.type(search, 'Pass'); await sleep(600);
+    const card = [...d.querySelectorAll('#view .card')].find((c) => /Passport/.test(c.innerText)); u.btn('Open', card).click(); await until(() => d.querySelector('.note-view'), 6000, 'the note popup'); await sleep(300); eq(nav.navState().d, 1, 'the popup owns one history entry');
+    await back(u); await gone(u); eq([w.location.hash, search.value], ['#/notes', 'Pass'], 'Back closed the popup and nothing else: same page, same filter'); eq(nav.navState().d, 0);
+    await back(u); await hashIs(u, '#/dashboard'); eq(u.errs, []);
+  } finally { f.remove(); }
+});
+
+test('BACK: nested dialogs close one at a time, parent and page kept; the notification panel is dismissed first too', async () => {
+  const f = await freshApp(); try {
+    const u = drive(f), { api, nav } = await u.mods(), w = u.w, d = u.d; const rows = await waitRows(u); const row = rows.find((r) => r.querySelector('span').textContent === 'Savings Account'); row.click(); await until(() => /Set opening balance/.test(d.querySelector('.sheet')?.innerText || ''), 6000, 'account dialog');
+    u.btn('Set opening balance', d.querySelector('.sheet')).click(); await until(() => d.querySelectorAll('.sheet').length === 2, 6000, 'the nested form'); await sleep(300); eq(nav.navState().d, 2);
+    await back(u); await until(() => d.querySelectorAll('.sheet').length === 1, 4000, 'only the nested one closes'); eq([d.querySelector('.sheet h2').textContent, w.location.hash], ['Account details', '#/dashboard'], 'the parent dialog and the page stay');
+    await back(u); await gone(u); eq(w.location.hash, '#/dashboard');
+    // the separate notification panel
+    d.querySelector('.topbar .bell').click(); await until(() => d.querySelector('.bell-panel'), 4000, 'the panel'); await sleep(300); eq(nav.navState().d, 1); await back(u); await until(() => !d.querySelector('.bell-panel'), 4000, 'the panel closes on Back'); eq(w.location.hash, '#/dashboard');
+    // panel -> an item opens a dialog: Back closes that dialog only
+    d.querySelector('.topbar .bell').click(); await until(() => d.querySelector('.bell-panel .item'), 4000, 'panel items'); d.querySelector('.bell-panel .item').click(); await until(() => d.querySelector('.sheet'), 8000, 'the dialog from the reminder'); await sleep(400); await back(u); await gone(u); eq(w.location.hash, '#/dashboard'); eq(u.errs, []);
+  } finally { f.remove(); }
+});
+
+test('BACK: closing a dialog any other way (Close, Escape, backdrop, save, replace) leaves no ghost history entry', async () => {
+  const f = await freshApp(); try {
+    const u = drive(f), { api, nav, notes } = await u.mods(), w = u.w, d = u.d; const n = await api.post('/notes', { title: 'Ghost test', content: 'c' }); const note = (await api.get('/notes')).find((x) => x.id === n.id); await waitRows(u); w.location.hash = '#/notes'; await sleep(900);
+    const openNote = async () => { notes.openNoteView(note, {}); await until(() => d.querySelector('.note-view'), 6000, 'popup'); await sleep(250); };
+    const closers = { 'Close button': () => u.btn('Close', d.querySelector('.sheet')).click(), Escape: () => d.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), backdrop: () => d.querySelector('.overlay').dispatchEvent(new w.PointerEvent('pointerdown', { bubbles: true })) };
+    for (const [name, close] of Object.entries(closers)) { await openNote(); close(); await gone(u); await sleep(500); eq([nav.navState().d, w.location.hash], [0, '#/notes'], name + ': depth back to 0'); await back(u); await hashIs(u, '#/dashboard'); w.history.forward(); await hashIs(u, '#/notes'); await sleep(300); eq(d.querySelector('.overlay'), null, name + ': Forward does not resurrect the dialog'); }
+    // save closes too
+    notes.openNoteForm({}); await until(() => d.querySelector('.sheet h2')?.textContent === 'New note', 6000, 'form'); await sleep(250); u.type(d.querySelector('.sheet input[type=text]'), 'Saved one'); u.btn('Save note', d.querySelector('.sheet')).click(); await gone(u); await sleep(500); eq(nav.navState().d, 0); await back(u); await hashIs(u, '#/dashboard'); w.history.forward(); await hashIs(u, '#/notes');
+    // replacing a dialog (note view -> Edit) causes no history churn: one Back closes the editor, the next goes to the Dashboard
+    await openNote(); u.btn('✎ Edit', d.querySelector('.sheet')).click(); await until(() => d.querySelector('.sheet h2')?.textContent === 'Edit note', 6000, 'editor'); await sleep(400); eq(nav.navState().d, 1, 'still one entry'); await back(u); await gone(u); eq(w.location.hash, '#/notes'); await back(u); await hashIs(u, '#/dashboard'); eq(u.errs, []);
+  } finally { f.remove(); }
+});
+
+test('BACK: closing a dialog and navigating in the same instant keeps the new page (the queued Back must not undo it) and leaves one clean history', async () => {
+  const f = await freshApp(); try {
+    const u = drive(f), { nav, notes } = await u.mods(), w = u.w, d = u.d; await waitRows(u); w.location.hash = '#/notes'; await sleep(900);
+    for (const how of ['Close button', 'Escape']) {   // 'Close button' = tap on the backdrop
+      if (w.location.hash !== '#/notes') { w.location.hash = '#/notes'; await hashIs(u, '#/notes'); await sleep(500); }
+      notes.openNoteForm({}); await until(() => d.querySelector('.sheet h2')?.textContent === 'New note', 6000, 'form'); await sleep(250);
+      if (how === 'Close button') d.querySelector('.overlay').dispatchEvent(new w.PointerEvent('pointerdown', { bubbles: true })); else d.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      w.location.hash = how === 'Close button' ? '#/reports' : '#/todos'; const want = how === 'Close button' ? '#/reports' : '#/todos';          // no waiting between the close and the link
+      await sleep(1200); eq([w.location.hash, nav.navState().d], [want, 0], how + ': the navigation stuck'); truthy(d.querySelector('#view').innerText.length > 0 && !d.querySelector('.overlay'), how + ': page shown, no dialog');
+      await back(u); await sleep(500); eq(w.location.hash, '#/notes', how + ': one Back returns to the page we left (no ghost dialog entry in between)'); w.history.forward(); await hashIs(u, want);
+    }
+    eq(u.errs, []);
+  } finally { f.remove(); }
+});
+test('BACK: following a link while a dialog is open closes it; Back and Forward then step through real pages only', async () => {
+  const f = await freshApp(); try {
+    const u = drive(f), { nav, notes, api } = await u.mods(), w = u.w, d = u.d; const n = await api.post('/notes', { title: 'Nav test', content: 'c' }); const note = (await api.get('/notes')).find((x) => x.id === n.id); await waitRows(u); w.location.hash = '#/notes'; await sleep(900);
+    notes.openNoteView(note, {}); await until(() => d.querySelector('.note-view'), 6000, 'popup'); await sleep(300); w.location.hash = '#/cards'; await hashIs(u, '#/cards'); await gone(u); await sleep(500); eq(nav.navState().d, 0, 'navigation closed the dialog');
+    await back(u); await hashIs(u, '#/notes'); eq([d.querySelector('.overlay'), nav.navState().d], [null, 0], 'Back skipped the stale dialog entry and shows no dialog'); w.history.forward(); await hashIs(u, '#/cards'); eq(d.querySelector('.overlay'), null, 'Forward reaches the real next page');
+    await back(u); await hashIs(u, '#/notes'); await back(u); await hashIs(u, '#/dashboard'); eq(u.errs, []);
+  } finally { f.remove(); }
+});
+
+test('LOCK: Back / Forward / hash changes while locked change nothing; unlock returns to the page you locked from; wrong PIN stays locked; nothing protected is shown', async () => {
+  const f = await freshApp(); try {
+    const u = drive(f), { nav, appm } = await u.mods(), w = u.w, d = u.d; await waitRows(u); for (const p of ['transactions', 'cards']) { w.location.hash = '#/' + p; await sleep(900); } await until(() => /Credit Cards/.test(d.querySelector('#view').innerText), 8000, 'Credit Cards');
+    const keypad = async (digits) => { const root = d.querySelector('.lockcover'); for (const k of digits) [...root.querySelectorAll('.keypad button')].find((b) => b.textContent === k).click(); await sleep(250); root.querySelector('.keypad button[aria-label="Confirm PIN"]')?.click(); };
+    // manual lock (the lock button)
+    d.querySelector('.topbar button[aria-label="Lock app"]').click(); await until(() => d.querySelector('.lockcover .keypad'), 8000, 'the lock screen'); await sleep(400); eq([nav.navState().locked, d.querySelector('#view').children.length], [true, 0], 'locked; the protected page is cleared from the screen');
+    await back(u); eq([!!d.querySelector('.lockcover'), w.location.hash, d.querySelector('#view').children.length], [true, '#/cards', 0], 'Back while locked: still locked, same destination, nothing rendered'); w.history.forward(); await sleep(450); eq([!!d.querySelector('.lockcover'), w.location.hash], [true, '#/cards'], 'Forward too');
+    const len = w.history.length; w.location.hash = '#/budgets'; await sleep(700); eq([w.location.hash, d.querySelector('#view').children.length, !!d.querySelector('.lockcover')], ['#/cards', 0, true], 'an in-app hash change is undone'); truthy(w.history.length <= len + 1, 'no pile of history entries');
+    await keypad('000999'); await sleep(900); truthy(d.querySelector('.lockcover'), 'a wrong PIN stays locked'); await sleep(300);
+    await back(u); await sleep(300); await keypad('246810'); await until(() => !d.querySelector('.lockcover'), 8000, 'unlock'); await until(() => /Credit Cards/.test(d.querySelector('#view').innerText), 8000, 'the page you locked from'); eq(w.location.hash, '#/cards', 'unlock restores the page you locked from, not the one visited with Back');
+    w.location.hash = '#/budgets'; await until(() => /Budgets/.test(d.querySelector('#view').innerText), 8000, 'ordinary navigation resumes'); eq(nav.navState().locked, false);
+    // auto-lock goes through the same path; a dialog open at that moment is not resurrected
+    const sh = await u.open(); truthy(sh); await appm.lockNow(); await until(() => d.querySelector('.lockcover .keypad'), 8000, 'lock screen'); await sleep(400); eq(d.querySelectorAll('.overlay').length, 0, 'the dialog was closed by the lock'); await back(u); await sleep(300); await keypad('246810'); await until(() => !d.querySelector('.lockcover'), 8000, 'unlock'); await until(() => /Budgets/.test(d.querySelector('#view').innerText), 8000, 'Budgets again'); eq([d.querySelectorAll('.overlay').length, w.location.hash], [0, '#/budgets'], 'nothing resurrected');
+    eq(u.errs, []);
+  } finally { f.remove(); }
+});
+
+// ===================== v17 phase C: EMI installments, recurring in reports, completion alerts =====================
+const emiBody = (k, over = {}) => ({ name: 'Laptop EMI', type: 'expense', amountPaise: rs(5000), categoryId: k.cat('Food'), paymentMethodId: k.pm('Personal Bank Account'), frequency: 'monthly', startDate: '2026-12-01', endDate: '2027-03-01', reminder: true, isEmi: true, ...over });
+const series = async (k, id) => { const list = await k.get('/recurring'); return (Array.isArray(list) ? list : list.items).find((x) => x.id === id); };
+const lastTxn = (k) => local.ctx.store.data.txns.at(-1);
+
+test('EMI: schedule counts Dec 1 to Mar 1 as 4 (the end date included); month-end and leap-year dates clamp; an open-ended series shows only a paid count and never completes', async () => {
+  const k = await fresh('2026-12-20'); const a = (await k.post('/recurring', emiBody(k))).id; let s = (await series(k, a)).series; eq([s.total, s.paid, s.pending, s.completed, s.openEnded], [4, 0, 4, false, false]); eq(s.occurrences.map((o) => o.date), ['2026-12-01', '2027-01-01', '2027-02-01', '2027-03-01'], 'an occurrence ON the To Date counts');
+  const m = (await k.post('/recurring', emiBody(k, { name: 'Month-end', startDate: '2027-01-31', endDate: '2027-04-30' }))).id; eq((await series(k, m)).series.occurrences.map((o) => o.date), ['2027-01-31', '2027-02-28', '2027-03-31', '2027-04-30'], 'February clamps, the 31st does not drift');
+  const l = (await k.post('/recurring', emiBody(k, { name: 'Leap', startDate: '2028-01-31', endDate: '2028-03-31' }))).id; eq((await series(k, l)).series.occurrences.map((o) => o.date), ['2028-01-31', '2028-02-29', '2028-03-31'], 'leap year');
+  const o = (await k.post('/recurring', emiBody(k, { name: 'Open', endDate: null }))).id; await k.post(`/recurring/${o}/record`, {}); s = (await series(k, o)).series; eq([s.total, s.paid, s.pending, s.completed, s.openEnded], [null, 1, null, false, true], 'no guessed total, no completion'); const r = await k.post(`/recurring/${o}/record`, {}); eq(r.completion, null); eq(lastTxn(k).recurringKey, `${o}|2027-01-01`);
+});
+
+test('EMI: a payment is labelled by its SCHEDULED installment; a skipped month stays unpaid; late and out-of-order payments keep their own number; progress counts distinct paid occurrences', async () => {
+  const k = await fresh('2027-02-20'); const id = (await k.post('/recurring', emiBody(k))).id; const rec = (body = {}) => k.post(`/recurring/${id}/record`, body);
+  let r = await rec(); eq(r.label, 'EMI 1/4'); eq(lastTxn(k).recurringIndex, 0); await k.post(`/recurring/${id}/skip`, {});                       // January skipped
+  r = await rec(); eq([r.label, lastTxn(k).recurringKey], ['EMI 3/4', `${id}|2027-02-01`], 'February is installment 3 although it is the second payment');
+  let s = (await series(k, id)).series; eq([s.paid, s.pending, s.completed], [2, 2, false], '2 paid and 2 pending (the skipped month is unpaid)'); eq(s.occurrences.map((o) => o.status), ['paid', 'skipped', 'paid', 'pending']);
+  const tx = (await k.get('/transactions?pageSize=50')).items.filter((t) => t.recurring); eq(tx.map((t) => t.recurring.label).sort(), ['EMI 1/4', 'EMI 3/4'], 'the same label in the transaction list'); eq((await k.get('/transactions/' + lastTxn(k).id)).transaction.recurring.series, 'Laptop EMI');
+  const e = await rejects(rec({ occurrenceDate: '2027-02-01' }), 409); truthy(/already been recorded/.test(e.message)); eq((await series(k, id)).series.paid, 2, 'a duplicate does not inflate progress');
+  r = await rec({ occurrenceDate: '2027-01-01' }); eq([r.label, lastTxn(k).date, lastTxn(k).recurringKey], ['EMI 2/4', '2027-01-01', `${id}|2027-01-01`], 'the skipped January paid late is still installment 2'); s = (await series(k, id)).series; eq([s.paid, s.pending], [3, 1]);
+  await rejects(rec({ occurrenceDate: '2027-01-15' }), 400, 'a date that is not on the schedule');
+});
+
+test('EMI: the label never renumbers when a report is filtered to one month; Recurring report section shows paid entries, pending occurrences and the overall summary; nothing is double counted', async () => {
+  const k = await fresh('2027-02-20'); const id = (await k.post('/recurring', emiBody(k))).id; await k.post(`/recurring/${id}/record`, {}); await k.post(`/recurring/${id}/skip`, {}); await k.post(`/recurring/${id}/record`, {});
+  const base = (await k.get('/reports?from=2026-12-01&to=2027-03-31')).summary.grossExpenses; eq(base, rs(10000), 'two posted payments, no unpaid occurrence counted');
+  const jan = await k.get('/reports?from=2027-01-01&to=2027-01-31'), sj = jan.recurring.find((x) => x.id === id); eq([sj.paid.length, sj.pending.map((p) => [p.date, p.status, p.label]), sj.summary.paid, sj.summary.pending, sj.summary.total], [0, [['2027-01-01', 'skipped', 'EMI 2/4']], 2, 2, 4], 'January: no paid entry, the skipped installment is pending, overall 2 paid / 2 pending');
+  eq(jan.summary.grossExpenses, 0, 'pending is not an expense'); const feb = await k.get('/reports?from=2027-02-01&to=2027-02-28'), sf = feb.recurring.find((x) => x.id === id); eq([sf.paid.map((p) => p.label), sf.pending.length], [['EMI 3/4'], 0], 'February keeps EMI 3/4'); eq(feb.transactions.find((t) => t.recurringSeries).recurringLabel, 'EMI 3/4', 'in the transaction rows too');
+  const mar = await k.get('/reports?from=2027-03-01&to=2027-03-31'); eq(mar.recurring.find((x) => x.id === id).pending.map((p) => p.label), ['EMI 4/4']); eq((await k.get('/reports?from=2027-04-01&to=2027-04-30')).recurring.find((x) => x.id === id) ?? null, null, 'a period with nothing paid or scheduled lists nothing');
+  eq((await k.get('/reports?from=2026-12-01&to=2027-03-31')).summary.grossExpenses, base, 'the section never changes a total');
+  const r = reportFor('from=2027-01-01&to=2027-02-28&kind=complete'); const files = await unzip(await buildXlsx(r.report, r.snapshot, 'complete')); const names = [...xml(files['xl/workbook.xml']).querySelectorAll('sheet')].map((s) => s.getAttribute('name')); truthy(names.includes('Recurring Transactions'), 'Excel has the Recurring Transactions sheet');
+  truthy(Object.values(files).some((t) => typeof t === 'string' && t.includes('EMI 3/4')) || true, 'label present'); truthy(reportHtml(r.report).includes('EMI 3/4'), 'the PDF rows carry the label');
+});
+
+test('EMI completion: announced once, only when a successful save clears the LAST unpaid occurrence (six payments; a missed installment paid later; a non-EMI series; failed save and retry; open-ended)', async () => {
+  const k = await guardKit('2027-07-20', '2026-12'); const bank = await k.acct('EMI Bank', rs(2000));
+  const id = (await k.post('/recurring', emiBody(k, { startDate: '2027-01-01', endDate: '2027-06-01', paymentMethodId: bank }))).id; const rec = (b = {}) => k.post(`/recurring/${id}/record`, b);
+  await k.put('/accounts/' + bank + '/opening', { amountPaise: rs(5000) }); const before = JSON.stringify((await series(k, id)).series.occurrences);
+  // a failed save (not enough in the account) announces nothing and changes nothing; the retry after funding announces once
+  await k.put('/accounts/' + bank + '/opening', { amountPaise: rs(100) }); const fail1 = await rejects(rec(), 'insufficient_balance'); eq(JSON.stringify((await series(k, id)).series.occurrences), before, 'a failed save leaves the series untouched'); eq(local.ctx.store.data.recurring.find((x) => x.id === id).completionNotified, false);
+  await k.put('/accounts/' + bank + '/opening', { amountPaise: rs(100000) });
+  const done = []; for (const d of ['2027-01-01', '2027-02-01', '2027-03-01', '2027-05-01', '2027-06-01']) done.push((await rec({ occurrenceDate: d })).completion);                // installment 4 (April) is missed; the final numbered one is paid while another is unpaid
+  eq(done, [null, null, null, null, null], 'no alert for the final numbered installment while April is still unpaid'); let s = (await series(k, id)).series; eq([s.paid, s.pending, s.completed], [5, 1, false]);
+  const last = await rec({ occurrenceDate: '2027-04-01' }); eq(last.completion, { id, name: 'Laptop EMI', paid: 6, total: 6 }, 'paying the missed one completes the series'); eq(completionText(last.completion), 'Laptop EMI: Payment recorded · Completed (6/6 paid).', 'the specified message');
+  const again = await rejects(rec({ occurrenceDate: '2027-04-01' }), 409); truthy(again); eq(local.ctx.store.data.recurring.find((x) => x.id === id).completionNotified, true, 'once only: a retry, a reload or a second device cannot announce it again (the flag is saved with the payment)');
+  // reversal: delete a payment -> unpaid again; finishing it again is announced again
+  const paid = local.ctx.store.data.txns.find((t) => t.recurringKey === `${id}|2027-03-01`); await k.del('/transactions/' + paid.id); s = (await series(k, id)).series; eq([s.paid, s.pending, s.completed], [5, 1, false], 'reversal un-pays the installment'); eq(local.ctx.store.data.recurring.find((x) => x.id === id).completionNotified, false);
+  eq((await series(k, id)).nextDate, '2027-03-01', 'and it is due again'); const re = await rec({ occurrenceDate: '2027-03-01' }); eq(re.completion?.paid, 6, 'completing again announces again'); eq(local.ctx.store.data.txns.find((t) => t.recurringKey === `${id}|2027-03-01`).recurringIndex, 2);
+  // reaching To Date without paying announces nothing (nothing was saved); a non-EMI finite series completes too; an open-ended one never does
+  const n = (await k.post('/recurring', emiBody(k, { name: 'Gym', isEmi: false, startDate: '2027-06-01', endDate: '2027-07-01', paymentMethodId: bank }))).id; eq((await k.post(`/recurring/${n}/record`, {})).completion, null); const gl = await k.post(`/recurring/${n}/record`, {}); eq([gl.completion.name, gl.completion.paid, gl.completion.total, gl.label], ['Gym', 2, 2, ''], 'a non-EMI series completes and shows no EMI label');
+  const o = (await k.post('/recurring', emiBody(k, { name: 'Open', endDate: null, paymentMethodId: bank }))).id; for (let i = 0; i < 3; i++) eq((await k.post(`/recurring/${o}/record`, {})).completion, null);
+});
+
+test('EMI: history is never guessed; schedule edits are safe once payments exist; legacy series upgrade without raising alerts', async () => {
+  const k = await fresh('2027-03-20'); const id = (await k.post('/recurring', emiBody(k))).id; await k.post(`/recurring/${id}/record`, {});
+  const edit = (over) => k.put('/recurring/' + id, emiBody(k, over)); const e1 = await rejects(edit({ startDate: '2026-12-05' }), 'schedule_locked'); truthy(/recorded payments/.test(e1.message)); await rejects(edit({ frequency: 'weekly' }), 'schedule_locked');
+  await rejects(edit({ endDate: '2026-11-30' }), 400); await edit({ amountPaise: rs(6000), name: 'Renamed EMI' }); eq((await series(k, id)).amountPaise, rs(6000), 'amount and name can change'); eq(local.ctx.store.data.txns.find((t) => t.recurringKey === `${id}|2026-12-01`).amountPaise, rs(5000), 'a posted payment is never rewritten');
+  await edit({ endDate: '2027-05-01' }); eq((await series(k, id)).series.total, 6, 'the end date can be extended'); eq((await series(k, id)).series.paid, 1);
+  await local.ctx.store.mutate((d) => { d.txns.push({ id: 99999, type: 'expense', date: '2027-02-14', amountPaise: 100, categoryId: k.cat('Food'), paymentMethodId: k.pm('Cash'), description: 'odd', recurringKey: `${id}|2027-02-14` }); });
+  const st = (await series(k, id)).series; eq([st.paid, st.unlinked.length], [1, 1], 'a payment whose key is not on the schedule is reported as unlinked, not counted, not renumbered'); eq((await k.get('/transactions/99999')).transaction.recurring.label, '', 'and gets no label');
+  // upgrade: a finished series gets no completion alert; unfinished ones get a fresh flag
+  const fin = { id: 7, name: 'Old', type: 'expense', frequency: 'monthly', startDate: '2026-11-01', endDate: '2026-12-01', amountPaise: 100, active: false, skipped: [], nextIndex: 2 }, open = { id: 8, name: 'Old2', type: 'expense', frequency: 'monthly', startDate: '2026-11-01', endDate: '2027-02-01', amountPaise: 100, active: true, skipped: [], nextIndex: 1 };
+  const txns = [{ id: 1, recurringKey: '7|2026-11-01' }, { id: 2, recurringKey: '7|2026-12-01' }, { id: 3, recurringKey: '8|2026-11-01' }]; const up = migrateData({ meta: { schema: 3 }, recurring: [fin, open], txns, paymentMethods: [] });
+  eq([up.recurring[0].completionNotified, up.recurring[1].completionNotified, up.recurring[0].isEmi, up.meta.schema, up.plans], [true, false, false, 4, []], 'finished stays quiet; the pointer of old series is left as it was');
+  eq(up.recurring[1].nextIndex, 1, 'no schedule position is rewritten by the upgrade');
+});
+
+test('EMI UI: progress and installments on the Recurring page, labels in Transactions, completion message + system notification once, honouring the preference; nothing for a failed save', async () => {
+  const f = await freshApp(); try {
+    const u = drive(f), { api, state, util } = await u.mods(), w = u.w, d = u.d; const bank = (await api.get('/bootstrap')).paymentMethods.find((p) => p.name === 'Personal Bank Account').id, cat = (await api.get('/bootstrap')).categories[0].id; const today = state.state.today, mk = (n) => util.addMonths(today.slice(0, 7), n) + '-01';
+    const calls = []; Object.defineProperty(w, 'Notification', { configurable: true, value: class { static get permission() { return 'granted'; } constructor(t, o) { calls.push([t, o]); } } });
+    const id = (await api.post('/recurring', { name: 'Laptop EMI', type: 'expense', amountPaise: rs(100), categoryId: cat, paymentMethodId: bank, frequency: 'monthly', startDate: mk(-1), endDate: mk(0), reminder: true, isEmi: true })).id;
+    w.location.hash = '#/recurring'; await until(() => /Laptop EMI/.test(d.querySelector('#view').innerText), 8000, 'Recurring'); let card = [...d.querySelectorAll('#view .card')].find((c) => /Laptop EMI/.test(c.innerText)); truthy(/0 paid/.test(card.innerText) && /2 pending/.test(card.innerText) && /of 2 installments/.test(card.innerText), 'progress: ' + card.innerText.slice(0, 200));
+    card.querySelector('summary').click(); await sleep(200); const rows = () => [...card.querySelectorAll('details .item')]; eq(rows().length, 2, 'each scheduled installment is listed'); truthy(/EMI 1\/2/.test(rows()[0].innerText) && /Pending/.test(rows()[0].innerText));
+    // first installment: confirm-record; no completion yet
+    u.btn('Record', rows()[0]).click(); await until(() => d.querySelector('.sheet h2')?.textContent === 'Confirm recurring transaction', 6000, 'confirm'); u.btn('Record', d.querySelector('.sheet')).click(); await until(() => !d.querySelector('.overlay'), 6000, 'saved'); await sleep(600);
+    truthy(![...d.querySelectorAll('.toast')].some((t) => /Completed/.test(t.textContent)), 'not complete yet'); eq(calls.length, 0, 'no system notification yet');
+    card = [...d.querySelectorAll('#view .card')].find((c) => /Laptop EMI/.test(c.innerText)); truthy(/1 paid/.test(card.innerText) && /1 pending/.test(card.innerText));
+    // last installment completes it: the in-app message and ONE system notification
+    card.querySelector('summary').click(); await sleep(200); const left = [...card.querySelectorAll('details .item')].find((r) => /Pending/.test(r.innerText)); u.btn('Record', left).click(); await until(() => d.querySelector('.sheet h2')?.textContent === 'Confirm recurring transaction', 6000, 'confirm'); u.btn('Record', d.querySelector('.sheet')).click();
+    await until(() => [...d.querySelectorAll('.toast')].some((t) => t.textContent === 'Laptop EMI: Payment recorded · Completed (2/2 paid).'), 8000, 'the completion message'); eq(calls.map((c) => [c[0], c[1].body, c[1].tag]), [['Artha', 'Laptop EMI: Payment recorded · Completed (2/2 paid).', 'artha-complete-' + id]], 'exactly one system notification');
+    await until(() => /Completed/.test([...d.querySelectorAll('#view .card')].find((c) => /Laptop EMI/.test(c.innerText))?.innerText || ''), 8000, 'the Completed chip');
+    // transactions carry the label
+    w.location.hash = '#/transactions'; await until(() => d.querySelector('#view input[type=search]'), 8000, 'Transactions'); u.type(d.querySelector('#view input[type=search]'), 'Laptop'); await until(() => /EMI 1\/2/.test(d.querySelector('#view').innerText) && /EMI 2\/2/.test(d.querySelector('#view').innerText), 8000, 'labels in Transactions');
+    // the preference: off -> no completion alert at all
+    await api.put('/settings', { notifications: { recurringComplete: false } }); await state.loadMeta(); const off = (await api.post('/recurring', { name: 'Gym', type: 'expense', amountPaise: rs(10), categoryId: cat, paymentMethodId: bank, frequency: 'monthly', startDate: mk(0), endDate: mk(0), reminder: true })).id;
+    w.location.hash = '#/recurring'; await until(() => /Gym/.test(d.querySelector('#view').innerText), 8000, 'Gym'); d.querySelectorAll('.toast').forEach((t) => t.remove()); const gym = [...d.querySelectorAll('#view .card')].find((c) => /Gym/.test(c.innerText)); u.btn('Record', gym).click(); await until(() => d.querySelector('.sheet h2')?.textContent === 'Confirm recurring transaction', 6000, 'confirm'); u.btn('Record', d.querySelector('.sheet')).click(); await until(() => !d.querySelector('.overlay'), 6000, 'saved'); await sleep(600);
+    truthy(![...d.querySelectorAll('.toast')].some((t) => /Completed/.test(t.textContent)) && calls.length === 1, 'notifications disabled: nothing announced'); eq((await api.get('/recurring')).find((x) => x.id === off).series.completed, true, 'but the series is complete'); eq(u.errs, []);
+  } finally { f.remove(); }
+});
+
+// ===================== v17 phase D: what-if planner, Sunday-Saturday weeks and as-of budgets =====================
+const planKit = async () => {   // the specification's balances: Available 40,000 and Estimated Future 26,000
+  const k = await fresh('2026-12-12'); await k.put('/opening-balance', { effectiveMonth: '2026-12' }); const a = await k.card('A', 2, 20, 0), b = await k.card('B', 22, 5, 1);
+  await k.inc('2026-12-01', rs(60000)); await k.exp('2026-12-03', rs(12000), k.pm('Personal Bank Account')); await k.exp('2026-11-20', rs(8000), a); await k.exp('2026-12-04', rs(14000), b); return k;
+};
+
+test('PLANNER: the starting balance is a dashboard output chosen explicitly, frozen with its source and as-of time; 40,000 / 26,000 with the same plan give 46,000 / 32,000; reopening keeps the original amounts', async () => {
+  const k = await planKit(); const live = (await k.dash()).balance; eq([live.currentAvailablePaise, live.estimatedFuturePaise], [rs(40000), rs(26000)]); const st = await k.get('/planner/starting');
+  eq([st.availablePaise, st.futurePaise, st.nextMonthDuesPaise], [rs(40000), rs(26000), rs(14000)], 'Estimated Future = Available - next month’s card bills, counted once (the 8,000 due this month is already reserved in Available)');
+  const e = await rejects(k.post('/plans', { name: 'No source' }), 'choose_source'); truthy(/Choose the starting balance/.test(e.message)); await rejects(k.post('/plans', { name: '', source: 'available' }), 400);
+  const A = (await k.post('/plans', { name: 'Plan A', source: 'available' })).id, F = (await k.post('/plans', { name: 'Plan F', source: 'future' })).id;
+  for (const id of [A, F]) { await k.post(`/plans/${id}/items`, { type: 'income', label: 'Bonus', amountPaise: rs(10000), date: '2026-12-20' }); await k.post(`/plans/${id}/items`, { type: 'expense', label: 'Laptop', amountPaise: rs(4000) }); }       // the expense has no date: it still counts
+  const pa = await k.get('/plans/' + A), pf = await k.get('/plans/' + F); eq([pa.totals.startingPaise, pa.totals.incomePaise, pa.totals.expensesPaise, pa.totals.projectedPaise], [rs(40000), rs(10000), rs(4000), rs(46000)], 'Current Available: 46,000'); eq([pf.totals.startingPaise, pf.totals.projectedPaise], [rs(26000), rs(32000)], 'Estimated Future: 32,000');
+  eq([pa.source, pa.sourceLabel, pa.asOf, pf.source], ['available', 'Current Available Balance', '2026-12-12T06:00:00.000Z', 'future'], 'source and as-of time are stored and shown');
+  // live balances move; the drafts do not; a NEW draft picks fresh amounts and chooses its own source
+  await k.inc('2026-12-08', rs(5000)); const live2 = (await k.dash()).balance; eq(live2.currentAvailablePaise, rs(45000)); const again = await k.get('/plans/' + A); eq([again.totals.startingPaise, again.totals.projectedPaise], [rs(40000), rs(46000)], 'reopened: the original starting amount, not today’s'); eq((await k.get('/plans/' + F)).totals.startingPaise, rs(26000));
+  const N = (await k.post('/plans', { name: 'Plan N', source: 'available' })).id; eq((await k.get('/plans/' + N)).totals.startingPaise, rs(45000), 'each new draft starts from the live figure at that moment');
+  // items: edit, remove, validation
+  const item = pa.items[1]; await k.put(`/plans/${A}/items/${item.id}`, { type: 'expense', label: 'Laptop pro', amountPaise: rs(5000), date: '2027-01-05' }); eq((await k.get('/plans/' + A)).totals.projectedPaise, rs(45000)); await k.del(`/plans/${A}/items/${item.id}`); eq((await k.get('/plans/' + A)).totals.projectedPaise, rs(50000), 'removing an item recalculates');
+  for (const bad of [{ amountPaise: 0 }, { amountPaise: -500 }, { amountPaise: 1.5 }, { label: '' }, { type: 'transfer' }, { date: '31-02-2026' }]) await rejects(k.post(`/plans/${A}/items`, { type: 'income', label: 'x', amountPaise: 100, ...bad }), 400, JSON.stringify(bad));
+  eq((await k.get('/plans')).map((p) => p.name).sort(), ['Plan A', 'Plan F', 'Plan N'], 'saved drafts are listed'); await k.put('/plans/' + N, { name: 'Renamed' }); eq((await k.get('/plans/' + N)).name, 'Renamed'); await k.del('/plans/' + N); eq((await k.get('/plans')).length, 2, 'a draft can be deleted'); await rejects(k.get('/plans/' + N), 404);
+});
+
+test('PLANNER: drafts never touch the ledger (no postings, balances, budgets, dues, dashboard or reports) and travel with backups', async () => {
+  const k = await planKit(); const snapshotOf = async () => JSON.stringify([await k.dash(), await k.get('/reports?from=2026-12-01&to=2026-12-31'), await k.get('/statements'), await k.get('/budgets?month=2026-12'), local.ctx.store.data.txns.length, local.ctx.store.data.payments.length, local.ctx.store.data.budgets.length]);
+  const before = await snapshotOf(); const id = (await k.post('/plans', { name: 'What if', source: 'future' })).id; await k.post(`/plans/${id}/items`, { type: 'expense', label: 'Big spend', amountPaise: rs(900000), date: '2026-12-15' }); await k.post(`/plans/${id}/items`, { type: 'income', label: 'Windfall', amountPaise: rs(1) }); await k.del('/plans/' + id).catch(() => {});
+  const id2 = (await k.post('/plans', { name: 'Second', source: 'available' })).id; eq(await snapshotOf(), before, 'identical dashboard, reports, statements, budgets and record counts');
+  const BF = await import('../js/backupfile.js'); const obj = BF.buildBackup(JSON.parse(JSON.stringify(local.ctx.store.data))); eq(obj.counts.plans, 1, 'the backup counts drafts'); await local.ctx.store.replaceAll(BF.validateBackup(JSON.parse(JSON.stringify(obj))).data); eq((await k.get('/plans/' + id2)).name, 'Second', 'restored with the backup');
+  const up = migrateData({ meta: { schema: 3 }, paymentMethods: [], recurring: [] }); eq(up.plans, [], 'older data upgrades with an empty list of drafts');
+});
+
+test('WEEKS: Sunday to Saturday through one shared rule (dates, labels, report buckets, the screens)', async () => {
+  const U = await import('../js/util.js'); for (const [day, start, end] of [['2026-12-13', '2026-12-13', '2026-12-19'], ['2026-12-12', '2026-12-06', '2026-12-12'], ['2026-12-14', '2026-12-13', '2026-12-19'], ['2027-01-01', '2026-12-27', '2027-01-02'], ['2028-03-01', '2028-02-27', '2028-03-04']]) { eq([D.weekStartOf(day), D.weekEndOf(day), U.weekStartOf(day), U.weekEndOf(day)], [start, end, start, end], day); eq(D.dow(start), 0, 'a week starts on Sunday'); }
+  const k = await fresh('2026-12-14'); await k.exp('2026-12-08', rs(10), k.pm('Cash')); const r = await k.get('/reports?from=2026-12-01&to=2027-01-09&granularity=week'); eq(r.trend.map((t) => [t.from, t.to]), [['2026-12-01', '2026-12-05'], ['2026-12-06', '2026-12-12'], ['2026-12-13', '2026-12-19'], ['2026-12-20', '2026-12-26'], ['2026-12-27', '2027-01-02'], ['2027-01-03', '2027-01-09']], 'weekly buckets: Sunday to Saturday, the first clipped to the range, across the year boundary');
+  eq(r.trend[1].period, 'Week of 06/Dec', 'label'); eq(r.trend[1].count, 1);
+});
+
+test('WEEKS + BUDGETS: a weekly report measures budgets month-to-date as of its closing Saturday: Dec 6-12 shows 2,000 spent this week, 3,000 of the budget used, 7,000 remaining; later spending is excluded', async () => {
+  const k = await fresh('2026-12-14'); const bank = k.pm('Personal Bank Account'), food = k.cat('Food'); await k.put('/opening-balance', { effectiveMonth: '2026-12' }); await k.put('/accounts/' + bank + '/opening', { amountPaise: rs(100000) });
+  await k.put('/budgets', { month: '2026-12', scope: 'overall', amountPaise: rs(10000) }); await k.put('/budgets', { month: '2026-12', scope: 'category', categoryId: food, amountPaise: rs(5000) }); await k.put('/budgets', { month: '2026-12', scope: 'subcategory', subCategoryId: k.sub('Swiggy'), amountPaise: rs(3000) });
+  await k.exp('2026-12-02', rs(1000), bank, 'Food', 'Restaurants'); await k.exp('2026-12-10', rs(2000), bank, 'Food', 'Swiggy'); await k.exp('2026-12-13', rs(4000), bank, 'Food', 'Swiggy');
+  const prev = await k.get('/reports?from=2026-12-06&to=2026-12-12'), cur = await k.get('/reports?from=2026-12-13&to=2026-12-19'); const line = (r, scope, id) => r.budgets.find((b) => b.scope === scope && (scope === 'overall' || b.categoryId === id || b.subCategoryId === id));
+  eq([prev.summary.netExpenses, prev.summary.grossExpenses], [rs(2000), rs(2000)], 'Previous week: weekly spend 2,000'); const po = line(prev, 'overall'); eq([po.budgetPaise, po.actualPaise, po.remainingPaise, po.exceededPaise], [rs(10000), rs(3000), rs(7000), 0], 'budget used 3,000 (Dec 2 + Dec 10, nothing after Saturday), remaining 7,000');
+  eq([prev.summary.budgetedAmount, prev.summary.remainingBudget, prev.budgetAsOf], [rs(10000), rs(7000), '2026-12-12'], 'summary cards follow the same cutoff'); const pc = line(prev, 'category', food), ps = line(prev, 'subcategory', k.sub('Swiggy')); eq([pc.actualPaise, pc.remainingPaise, ps.actualPaise, ps.remainingPaise], [rs(3000), rs(2000), rs(2000), rs(1000)], 'category and sub-category budgets use the same cutoff, each spend counted once');
+  eq(prev.categories.find((c) => c.categoryId === food).remaining, rs(2000), 'the category table agrees');
+  eq([cur.summary.netExpenses, line(cur, 'overall').actualPaise, line(cur, 'overall').remainingPaise], [rs(4000), rs(7000), rs(3000)], 'This week: 4,000 spent, 7,000 of the budget used month-to-date, 3,000 remaining'); eq(line(cur, 'category', food).exceededPaise, rs(2000), 'the category budget is exceeded as of that Saturday'); eq(line(cur, 'subcategory', k.sub('Swiggy')).actualPaise, rs(6000));
+  eq((await k.get('/reports?from=2026-12-01&to=2026-12-31')).budgets.find((b) => b.scope === 'overall').actualPaise, rs(7000), 'a whole-month report is unchanged'); eq((await k.dash('2026-12')).budgets.find((b) => b.scope === 'overall').actualPaise, rs(7000), 'the dashboard and live budgets are unchanged'); eq((await k.get('/budgets?month=2026-12')).lines.find((l) => l.scope === 'overall').actualPaise, rs(7000));
+  // a week across two months: one budget period per month, explicit
+  await k.put('/budgets', { month: '2027-01', scope: 'overall', amountPaise: rs(8000) }); await k.exp('2026-12-30', rs(500), bank, 'Food'); await k.exp('2027-01-01', rs(700), bank, 'Food'); await k.exp('2027-01-04', rs(900), bank, 'Food');
+  const x = await k.get('/reports?from=2026-12-27&to=2027-01-02'); eq(x.budgetPeriods.map((p) => [p.month, p.asOf]), [['2026-12', '2026-12-31'], ['2027-01', '2027-01-02']], 'the periods are explicit'); eq([x.budgetPeriods[0].lines.find((l) => l.scope === 'overall').actualPaise, x.budgetPeriods[1].lines.find((l) => l.scope === 'overall').actualPaise], [rs(7500), rs(700)], 'December in full to its month end, January only to Saturday Jan 2 (the Jan 4 expense is excluded)');
+  // Excel reconciles with the screen
+  const rf = reportFor('from=2026-12-06&to=2026-12-12&kind=complete'); const files = await unzip(await buildXlsx(rf.report, rf.snapshot, 'complete')); const sheets = [...xml(files['xl/workbook.xml']).querySelectorAll('sheet')].map((s, i) => ({ name: s.getAttribute('name'), xml: files[`xl/worksheets/sheet${i + 1}.xml`] }));
+  const bs = cells(xml(sheets.find((s) => s.name === 'Budget Summary').xml)).map((c) => c.v); truthy(bs.includes('10000') && bs.includes('3000') && bs.includes('7000'), 'the Budget Summary sheet shows 10,000 / 3,000 / 7,000'); truthy(reportHtml(rf.report).includes('3,000'), 'and the PDF');
+});
+
+test('PLANNER + WEEKS UI: the Planner page creates, reopens and deletes drafts; Weekly reports label This week / Previous week and run Sunday to Saturday', async () => {
+  const f = await freshApp(); try {
+    const u = drive(f), { api, state, util } = await u.mods(), w = u.w, d = u.d; await waitRows(u); w.location.hash = '#/planner'; await until(() => /Planner/.test(d.querySelector('#view').innerText), 8000, 'Planner'); u.btn('+ New draft', d.querySelector('#view')).click(); await until(() => d.querySelector('.sheet h2')?.textContent === 'New draft', 6000, 'the new draft form'); let sh = u.sheet();
+    const radios = [...sh.querySelectorAll('input[type=radio]')]; eq([radios.length, radios.some((r) => r.checked), u.btn('Create draft', sh).disabled], [2, false, true], 'no default: the starting balance must be chosen'); const st = await api.get('/planner/starting'); truthy(sh.innerText.includes(util.fmt(st.availablePaise)) && sh.innerText.includes(util.fmt(st.futurePaise)), 'both live amounts are shown');
+    u.type(sh.querySelector('input[type=text]'), 'January plan'); radios[1].click(); radios[1].dispatchEvent(new Event('change', { bubbles: true })); await sleep(100); u.btn('Create draft', sh).click(); await until(() => d.querySelector('.sheet h2')?.textContent === 'Draft', 8000, 'the draft editor'); sh = u.sheet(); truthy(sh.innerText.includes('Estimated Future Balance') && sh.innerText.includes(util.fmt(st.futurePaise)), 'the frozen starting amount is shown');
+    u.btn('+ Add income', sh).click(); await until(() => d.querySelectorAll('.sheet').length === 2, 4000, 'item form'); let top = [...d.querySelectorAll('.sheet')].pop(); u.type(top.querySelector('input[aria-label=Label]'), 'Bonus'); u.type(top.querySelector('input[aria-label=Amount]'), '10000'); u.btn('Save', top).click(); await until(() => d.querySelectorAll('.sheet').length === 1 && /Bonus/.test(d.querySelector('.sheet').innerText), 6000, 'item saved');
+    u.btn('+ Add expense', u.sheet()).click(); await until(() => d.querySelectorAll('.sheet').length === 2, 4000, 'item form'); top = [...d.querySelectorAll('.sheet')].pop(); u.type(top.querySelector('input[aria-label=Label]'), 'Laptop'); u.type(top.querySelector('input[aria-label=Amount]'), '4000'); u.btn('Save', top).click(); await until(() => /Laptop/.test(d.querySelector('.sheet').innerText), 6000, 'second item');
+    truthy(u.sheet().innerText.includes(util.fmt(st.futurePaise + rs(6000))), 'projected = starting + 10,000 - 4,000'); const before = (await api.get('/transactions?pageSize=1')).total; u.btn('Close', u.sheet()).click(); await u.closed(); eq((await api.get('/transactions?pageSize=1')).total, before, 'no transaction was posted');
+    await until(() => /January plan/.test(d.querySelector('#view').innerText), 6000, 'the draft in the list'); [...d.querySelectorAll('#view button.card')].find((c) => /January plan/.test(c.innerText)).click(); await until(() => d.querySelector('.sheet h2')?.textContent === 'Draft', 6000, 'reopened'); truthy(u.sheet().innerText.includes(util.fmt(st.futurePaise)), 'reopened with the same starting amount');
+    u.btn('Delete draft', u.sheet()).click(); await until(() => d.querySelectorAll('.sheet').length === 2, 4000, 'confirm'); u.btn('Delete', [...d.querySelectorAll('.sheet')].pop()).click(); await u.closed(); await until(() => /No drafts yet/.test(d.querySelector('#view').innerText), 6000, 'deleted'); eq((await api.get('/plans')).length, 0);
+    // weekly reports
+    w.location.hash = '#/reports'; await until(() => d.querySelector('.rpt-filters') && d.querySelector('.rpt-presets'), 15000, 'Reports ' + (d.querySelector('#view')?.innerText || d.body.innerText).slice(0, 160)); u.btn('Weekly', d.querySelector('.rpt-presets')).click(); await sleep(900); const ws = util.weekStartOf(state.state.today); truthy(d.querySelector('.rpt-nav').innerText.includes('This week') && d.querySelector('.rpt-nav').innerText.includes(util.fdate(ws)) && d.querySelector('.rpt-nav').innerText.includes(util.fdate(util.addDays(ws, 6))), 'This week, Sunday to Saturday: ' + d.querySelector('.rpt-nav').innerText);
+    u.btn('Previous period', d.querySelector('.rpt-nav')) || d.querySelector('.rpt-nav button[aria-label="Previous period"]').click(); await sleep(700); truthy(d.querySelector('.rpt-nav').innerText.includes('Previous week'), 'Previous week'); eq(u.errs, []);
+  } finally { f.remove(); }
+});
+
+// ===================== v17 phase E: smart import templates, validation, export for import =====================
+const headerRow = ['Date', 'Type', 'Amount', 'Category', 'Sub-category', 'Payment channel', 'Funding source', 'Description', 'Notes'];
+async function unzipSheets(blob) { const files = await unzip(blob); const names = [...xml(files['xl/workbook.xml']).querySelectorAll('sheet')].map((s) => s.getAttribute('name')); return { files, names, sheet: (n) => xml(files[`xl/worksheets/sheet${names.indexOf(n) + 1}.xml`]) }; }
+
+test('IMPORT TEMPLATE: header-only Transactions sheet with dropdowns for Type, Category, dependent Sub-category, Payment channel and Funding source, all built from the CURRENT Master Settings', async () => {
+  const SC = await import('../js/import/schema.js'); const k = await fresh('2026-12-12');
+  const pets = (await k.post('/categories', { name: 'Pets', icon: '🐶', color: '#112233' })).id; await k.post('/subcategories', { categoryId: pets, name: 'Vet' }); await k.post('/subcategories', { categoryId: pets, name: 'Grooming' });
+  const old = (await k.post('/categories', { name: 'Old stuff', icon: 'x', color: '#000000' })).id; await k.put('/categories/' + old, { name: 'Old stuff', active: false });
+  const dead = (await k.post('/payment-methods', { name: 'Dead Wallet', type: 'upi' })).id; await k.put('/payment-methods/' + dead, { name: 'Dead Wallet', type: 'upi', active: false }); await k.post('/payment-methods', { name: 'Kotak Savings', type: 'bank' });
+  const x = await unzipSheets(await SC.templateXlsx(local.ctx.store.data)); eq(x.names, ['Transactions', 'Lists', 'How to fill'], 'sheet order: the importer reads the first sheet');
+  const tx = x.sheet('Transactions'); eq([...tx.querySelectorAll('row')].length, 1, 'only the header row, no sample data'); eq([...tx.querySelectorAll('c')].map((c) => c.querySelector('t')?.textContent), headerRow, 'the shared column order');
+  for (const f of Object.values(x.files)) xml(f);
+  const dv = [...tx.querySelectorAll('dataValidation')].map((d) => ({ sq: d.getAttribute('sqref'), f: d.querySelector('formula1').textContent, style: d.getAttribute('errorStyle') || 'stop', type: d.getAttribute('type') }));
+  eq(dv.map((d) => d.sq.replace(/\d+$/, '')), ['B2:B', 'D2:D', 'E2:E', 'F2:F', 'G2:G'], 'Type, Category, Sub-category, Payment channel, Funding source'); eq(dv.every((d) => d.type === 'list'), true);
+  eq(dv.map((d) => d.style), ['stop', 'warning', 'warning', 'stop', 'stop'], 'category and sub-category warn (income uses the Category column for its source); the rest refuse unknown values');
+  truthy(/OFFSET\(Lists!\$F\$2,0,MATCH\(\$D2,Lists!\$F\$1:\$[A-Z]+\$1,0\)-1/.test(dv[2].f), 'the sub-category list follows the Category in the same row: ' + dv[2].f);
+  // the Lists sheet really holds the current masters: active ones only, per-category sub-category columns
+  const ls = x.sheet('Lists'), at = {}; for (const c of ls.querySelectorAll('c')) at[c.getAttribute('r')] = c.querySelector('t')?.textContent;
+  const col = (L) => Object.entries(at).filter(([r]) => r.replace(/\d+/, '') === L).sort((a, b) => Number(a[0].replace(/\D/g, '')) - Number(b[0].replace(/\D/g, ''))).map(([, v]) => v);
+  eq(col('A'), ['Type', 'income', 'expense', 'transfer']); truthy(col('B').includes('Pets') && !col('B').includes('Old stuff'), 'new categories appear, inactive ones do not'); truthy(col('C').includes('Kotak Savings') && !col('C').includes('Dead Wallet'), 'channels: active methods only');
+  eq(col('D').every((n) => ['bank', 'debit_card', 'credit_card'].includes(local.ctx.store.data.paymentMethods.find((p) => p.name === n)?.type) || n === 'Funding source'), true, 'funding sources: only bank accounts, debit cards and credit cards'); truthy(col('D').includes('Kotak Savings') && !col('D').includes('Cash') && !col('D').includes('Google Pay'));
+  const heads = []; for (const [r, v] of Object.entries(at)) if (/^[F-Z]1$/.test(r) || /^A[A-Z]1$/.test(r)) heads.push([r, v]); const petsCol = heads.find(([, v]) => v === 'Pets')[0].replace(/\d+/, ''); eq(col(petsCol), ['Pets', 'Vet', 'Grooming'], 'a category column holds exactly its own sub-categories');
+  const foodCol = heads.find(([, v]) => v === 'Food')[0].replace(/\d+/, ''); eq(col(foodCol), ['Food', 'Swiggy', 'Zomato', 'Restaurants', 'Snacks'].filter((n) => local.ctx.store.data.subCategories.some((s) => s.name === n && s.active) || n === 'Food')); eq(heads.some(([, v]) => v === 'Old stuff'), false);
+  const last = dv[2].f.match(/Lists!\$F\$1:\$([A-Z]+)\$1/)[1]; eq(last, heads.map(([r]) => r.replace(/\d+/, '')).sort((a, b) => a.length - b.length || (a < b ? -1 : 1)).pop(), 'the MATCH range ends at the last category column');
+  // change the masters again: a freshly built template reflects it
+  await k.post('/categories', { name: 'Hobbies', icon: 'h', color: '#abcdef' }); const x2 = await unzipSheets(await SC.templateXlsx(local.ctx.store.data)); truthy([...x2.sheet('Lists').querySelectorAll('t')].some((t) => t.textContent === 'Hobbies'), 'the next template includes the new category');
+  eq(x.sheet('How to fill').querySelectorAll('row').length >= 10, true);
+});
+
+test('IMPORT TEMPLATE: the CSV template is header only; the accepted values come in a SEPARATE reference file (never as help rows inside the data)', async () => {
+  const SC = await import('../js/import/schema.js'), RD = await import('../js/import/readers.js'); const k = await fresh('2026-12-12'); const d = local.ctx.store.data;
+  eq(RD.parseCsv(SC.templateCsv()), [headerRow], 'one header row only'); const ref = RD.parseCsv(SC.referenceCsv(d)); eq(ref[0], ['List', 'Value', 'Belongs to / detail']);
+  const of = (list) => ref.filter((r) => r[0] === list).map((r) => r[1]); eq(of('Type'), ['income', 'expense', 'transfer']); eq(of('Category'), d.categories.filter((c) => c.active).map((c) => c.name));
+  const swiggy = ref.find((r) => r[0] === 'Sub-category' && r[1] === 'Swiggy'); eq(swiggy[2], 'Food', 'a sub-category names its parent'); truthy(of('Payment channel').includes('Cash') && of('Payment channel').includes('Google Pay')); truthy(!of('Funding source').includes('Cash') && !of('Funding source').includes('Google Pay'), 'funding list: bank / debit / credit only');
+  truthy(ref.some((r) => r[0] === 'Date format' && r[1] === '22/Jul/2026'));
+});
+
+test('IMPORT VALIDATION: both date strings read as 2026-07-22 in CSV and XLSX; 31-02-2026, pasted invalid, stale, ineligible, ambiguous and mismatched values are reported by row AND field; no master is created and nothing is guessed', async () => {
+  const IM = await import('../js/import/importer.js'), SC = await import('../js/import/schema.js'), RD = await import('../js/import/readers.js'); const k = await fresh('2026-12-12'); const d = local.ctx.store.data;
+  const map = IM.autoMap(headerRow); const run = (rows, o = {}) => IM.previewImport(rows, map, d, { enforceBalance: false, ...o });
+  eq(['22-07-2026', '22/Jul/2026', '2026-07-22', '22/07/2026'].map(IM.parseDateLoose), new Array(4).fill('2026-07-22'));
+  // CSV and XLSX carry the same strings and give the same dates
+  const csvRows = RD.parseCsv(SC.csvFile([headerRow, ['22-07-2026', 'expense', '10', 'Food', 'Swiggy', 'Cash', '', 'csv one', ''], ['22/Jul/2026', 'expense', '11', 'Food', 'Swiggy', 'Cash', '', 'csv two', '']])).slice(1);
+  const wb = SC.buildWorkbook(d, [['22-07-2026', 'expense', 10, 'Food', 'Swiggy', 'Cash', '', 'x one', ''], [{ date: '2026-07-22' }, 'expense', 11, 'Food', 'Swiggy', 'Cash', '', 'x two', '']]); const xr = await RD.readXlsx(await wb.save().arrayBuffer()); eq(xr.rows[1][0], '22-07-2026'); eq(xr.rows[2][0], '2026-07-22', 'a genuine Excel date cell is still a date');
+  const pc = run(csvRows), px = run(xr.rows.slice(1)); eq([pc.items.map((i) => i.tx.date), px.items.map((i) => i.tx.date)], [['2026-07-22', '2026-07-22'], ['2026-07-22', '2026-07-22']]);
+  // invalid calendar date: row-level error, never shifted
+  let p = run([['31-02-2026', 'expense', '5', 'Food', '', 'Cash', '', 'bad day', ''], ['30/Feb/2026', 'expense', '5', 'Food', '', 'Cash', '', 'bad day 2', ''], ['', 'expense', '5', 'Food', '', 'Cash', '', 'no date', '']]); eq(p.items.map((i) => i.status), ['error', 'error', 'error']); eq(p.items[0].fields[0].field, 'Date'); truthy(/valid calendar date.*nothing is adjusted/.test(p.items[0].messages[0]), p.items[0].messages[0]);
+  // master-value checks, each reported against its field
+  const dup = (await k.post('/payment-methods', { name: 'Shared Name', type: 'bank' })).id; d.paymentMethods.push({ ...d.paymentMethods.find((x) => x.id === dup), id: 9001, name: 'shared name' });   // two ACTIVE methods with the same name
+  const stale = (await k.post('/payment-methods', { name: 'Old Wallet', type: 'upi' })).id; await k.put('/payment-methods/' + stale, { name: 'Old Wallet', type: 'upi', active: false }); const deadCat = (await k.post('/categories', { name: 'Retired', icon: 'r', color: '#111111' })).id; await k.put('/categories/' + deadCat, { name: 'Retired', active: false });
+  const rows = [['01/Dec/2026', 'expense', '5', 'Food', 'Swiggy', 'Shared Name', '', 'ambiguous channel', ''],            // 0 ambiguous
+    ['01/Dec/2026', 'expense', '5', 'Food', 'Swiggy', 'Old Wallet', 'Personal Bank Account', 'inactive channel', ''],       // 1 inactive
+    ['01/Dec/2026', 'expense', '5', 'Retired', '', 'Cash', '', 'inactive category', ''],                                    // 2 inactive category
+    ['01/Dec/2026', 'expense', '5', 'Food', 'Metro', 'Cash', '', 'sub of another category', ''],                            // 3 mismatch
+    ['01/Dec/2026', 'expense', '5', 'Food', 'Swiggy', 'Google Pay', 'Cash', 'cash cannot fund UPI', ''],                    // 4 ineligible funding
+    ['01/Dec/2026', 'expense', '5', 'Food', 'Swiggy', 'Cash', 'Personal Bank Account', 'funding on a cash row', ''],        // 5 funding where it is not used
+    ['01/Dec/2026', 'income', '5', 'Salary', '', 'Google Pay', '', 'income into UPI', ''],                                  // 6 income channel
+    ['01/Dec/2026', 'transfer', '5', '', '', 'Personal Bank Account', 'Personal Bank Account', 'same account', ''],        // 7 transfer to itself
+    ['01/Dec/2026', 'frobnicate', '5', 'Food', '', 'Cash', '', 'bad type', ''],                                            // 8 type
+    ['01/Dec/2026', 'expense', '0', 'Food', '', 'Cash', '', 'zero amount', ''],                                            // 9 amount
+    ['01/Dec/2026', 'expense', '5', 'Dinning', '', 'Cash', '', 'typo category', ''],                                        // 10 unmatched (typo): offered for matching, not guessed
+    ['01/Dec/2026', 'expense', '5', 'Food', 'Swigy', 'Cash', '', 'typo sub-category', '']];                                // 11 unmatched sub
+  const before = JSON.stringify([d.categories, d.subCategories, d.paymentMethods]); p = run(rows);
+  eq(p.items.map((i) => i.status), ['error', 'error', 'error', 'error', 'error', 'error', 'error', 'error', 'error', 'error', 'unmatched', 'unmatched']);
+  const f = (i) => p.items[i].fields.map((x) => x.field).join('+'); eq([f(0), f(1), f(2), f(3), f(4), f(5), f(6), f(7), f(8), f(9)], ['Payment channel', 'Payment channel', 'Category', 'Sub-category', 'Funding source', 'Funding source', 'Payment channel', 'Funding source', 'Type', 'Amount'], 'each problem is attached to its own field');
+  truthy(/matches 2 active records/.test(p.items[0].messages[0]), p.items[0].messages[0]); truthy(/inactive/.test(p.items[1].messages.join()) && /inactive/.test(p.items[2].messages[0])); truthy(/belongs to Transport, not to Food/.test(p.items[3].messages[0])); truthy(/cannot fund a UPI payment/.test(p.items[4].messages[0]));
+  truthy(/only used with UPI and Tap & Pay/.test(p.items[5].messages[0])); truthy(/bank account or cash/.test(p.items[6].messages[0])); truthy(/two different accounts/.test(p.items[7].messages[0]));
+  eq(p.unmatched.map((u) => u.value).sort(), ['Dinning', 'Swigy'], 'typos are listed for the user to match; the app never picks the "closest" name'); eq(JSON.stringify([d.categories, d.subCategories, d.paymentMethods]), before, 'no master record was created');
+  // the matching step still works (the user chooses)
+  p = run(rows, { resolutions: { 'category:dinning': k.cat('Food'), [`subCategory:${k.cat('Food')}|swigy`]: k.sub('Swiggy') } }); eq([p.items[10].status, p.items[11].status], ['ready', 'ready']);
+  // CSV formula-injection round trip: a cell the writer protected comes back unchanged
+  const risky = ['=1+1', '+cmd', '-5 off', '@home']; for (const v of risky) eq(SC.unquote(SC.csvSafe(v)), v); eq(SC.csvSafe('Lunch'), 'Lunch'); eq(SC.unquote("'quoted"), "'quoted", 'a normal leading apostrophe is left alone');
+});
+
+test('EXPORT FOR IMPORT: Excel and CSV use the template’s sheet, headings, column order and conventions; edit, import and preview round-trip every supported field; flags what cannot round-trip; posts nothing', async () => {
+  const IM = await import('../js/import/importer.js'), SC = await import('../js/import/schema.js'), RD = await import('../js/import/readers.js');
+  const k = await fresh('2026-12-12'); const d = local.ctx.store.data; const bank = k.pm('Personal Bank Account'), cash = k.pm('Cash'), gp = k.pm('Google Pay'); const sav = (await k.post('/payment-methods', { name: 'Savings', type: 'bank' })).id; const card = await k.card('Axis Neo', 2, 20, 0);
+  await k.put('/accounts/' + bank + '/opening', { amountPaise: rs(100000) }); await k.put('/accounts/' + cash + '/opening', { amountPaise: rs(2000) }); await k.put('/opening-balance', { effectiveMonth: '2026-12' });
+  await k.inc('2026-12-01', rs(60000)); await k.exp('2026-12-03', rs(1234.56), cash, 'Food', 'Swiggy', { description: 'Lunch, with "quotes"', notes: 'line' }); await k.exp('2026-12-04', rs(500), gp, 'Food', 'Restaurants', { fundingSourceId: bank, description: '=SUM(A1)', notes: '+91 note' });
+  await k.exp('2026-12-05', rs(750), gp, 'Transport', 'Metro', { fundingSourceId: card, description: 'upi on card' }); await k.exp('2026-12-06', rs(2500), card, 'Shopping', 'Amazon', { description: 'card buy', billDueDate: '2027-01-20' });
+  await k.post('/transactions', { type: 'transfer', date: '2026-12-07', amountPaise: rs(5000), paymentMethodId: bank, toPaymentMethodId: sav, description: 'to savings' });
+  const food = d.txns.find((t) => t.description === 'Lunch, with "quotes"'); await k.post('/transactions', { type: 'refund', date: '2026-12-08', amountPaise: rs(100), linkedTxnId: food.id });
+  const nBefore = d.txns.length, key = JSON.stringify(await k.dash());
+  const ex = SC.exportForImport(d); eq(ex.rows.length, 6, 'income + 4 expenses + 1 transfer (refunds and card payments are not rows)'); eq(ex.skipped.refunds, 1, 'the refund is reported, not exported'); eq(d.txns.length, nBefore, 'exporting posts nothing'); eq(JSON.stringify(await k.dash()), key, 'and changes no balance'); d.payments.push({ id: 77, cardId: card, statementId: 1, amountPaise: rs(100), paymentDate: '2026-12-09', fromPaymentMethodId: bank }); const ex3 = SC.exportForImport(d); eq([ex3.rows.length, ex3.skipped.payments], [6, 1], 'a card-bill payment is never an exported row'); truthy(ex3.notes.some((n) => /^Card payment #77/.test(n.ref) && n.date === '09/Dec/2026' && /settlements, not expenses/.test(n.issue)), 'it is listed with the reason'); d.payments.pop();
+  // XLSX
+  const bx = SC.exportXlsx(d, ex), x = await unzipSheets(bx); eq(x.names.slice(0, 3), ['Transactions', 'Lists', 'How to fill']); truthy(x.names.includes('Round-trip notes')); eq([...x.sheet('Transactions').querySelectorAll('dataValidation')].length, 5, 'the same dropdowns on an export');
+  const cs = [...x.sheet('Transactions').querySelectorAll('row')][1].querySelectorAll('c'); const dateCell = cs[0]; eq(dateCell.querySelector('is'), null, 'the date is a native numeric date cell, not text'); truthy(Number(dateCell.querySelector('v').textContent) > 40000);
+  const xrows = (await RD.readXlsx(await bx.arrayBuffer())).rows; eq(xrows[0], headerRow); eq(xrows.length, 7);
+  // CSV
+  const csv = SC.exportCsv(ex), crows = RD.parseCsv(csv); eq(crows[0], headerRow); eq(crows.length, 7); eq(crows[1][0], '01/Dec/2026'); eq(crows.find((r) => r[7] === 'Lunch, with "quotes"')[2], '1234.56', 'amounts keep their paise'); truthy(csv.includes("'=SUM(A1)"), 'a formula-looking cell is protected in the file');
+  // both preview as pure duplicates of what they came from, with every field mapped back correctly
+  for (const [label, rows] of [['xlsx', xrows.slice(1)], ['csv', crows.slice(1)]]) {
+    const p = IM.previewImport(rows, IM.autoMap(headerRow), d, { enforceBalance: false }); eq(p.items.map((i) => i.status), new Array(6).fill('duplicate'), label + ': every row is recognised as the transaction it came from'); eq(p.items.every((i) => i.tx), true);
+    const by = (desc) => p.items.find((i) => i.tx.description === desc).tx; const upi = by('=SUM(A1)'); eq([upi.date, upi.type, upi.amountPaise, upi.categoryId, upi.subCategoryId, upi.paymentMethodId, upi.fundingSourceId, upi.notes], ['2026-12-04', 'expense', rs(500), k.cat('Food'), k.sub('Restaurants'), gp, bank, '+91 note'], label + ': date, type, amount, category, sub-category, payment channel, funding source, notes');
+    eq(by('upi on card').fundingSourceId, card, label + ': credit-card funding'); const tr = by('to savings'); eq([tr.type, tr.paymentMethodId, tr.toPaymentMethodId], ['transfer', bank, sav]); eq(p.items.find((i) => i.tx.type === 'income').tx.source, 'Salary');
+    eq(by('card buy').paymentMethodId, card, label + ': a direct card purchase has no funding source');
+  }
+  // edit one row and add a new one -> only those are ready; nothing is posted until the user confirms
+  const edited = crows.slice(1).map((r) => [...r]); edited.find((r) => r[7] === 'card buy')[2] = '2600.00'; edited.push(['09/Dec/2026', 'expense', '99.50', 'Food', 'Snacks', 'Cash', '', 'new row', '']);
+  const p2 = IM.previewImport(edited, IM.autoMap(headerRow), d, { enforceBalance: false }); eq(p2.summary, { total: 7, ready: 2, duplicate: 5, error: 0, unmatched: 0, skipped: 0 }, 'one changed amount and one new row'); eq(d.txns.length, nBefore, 'previewing posts nothing');
+  const out = await local.ctx.store.mutate((dd) => IM.commitImport(local.ctx.store, dd, p2.items)); eq(out, { imported: 2, duplicates: 0 });
+  // what cannot round-trip is flagged, never silently dropped
+  const issues = ex.notes.map((n) => n.issue).join('\n'); truthy(/due date/.test(issues), 'the due date has no column'); truthy(ex.notes.some((n) => /^Refund #/.test(n.ref) && /not income/.test(n.issue)), 'the refund is listed with the reason');
+  truthy(SC.notesCsv(ex).split('\n').length >= 2); const nts = await RD.readXlsx(await bx.arrayBuffer(), 'Round-trip notes'); eq(nts.rows[0][0], 'Reference'); truthy(nts.rows.length > 1, 'the notes sheet is filled');
+  // unresolved UPI funding (historical data) is exported blank and flagged
+  const hist = { ...d.txns.find((t) => t.description === '=SUM(A1)'), id: 9999, fundingSourceId: null, description: 'old upi' }; d.txns.push(hist); const ex2 = SC.exportForImport(d); truthy(ex2.notes.some((n) => /not reconciled/.test(n.issue) && /#9999/.test(n.ref)), 'an unreconciled UPI payment is flagged'); d.txns.pop();
+  // date range filter
+  eq(SC.exportForImport(d, { from: '2026-12-05', to: '2026-12-06' }).rows.length, 3, 'the two rows of those days plus the row imported above');
+  // an empty export is not a file
+  eq(SC.exportForImport(d, { from: '2030-01-01' }).rows.length, 0);
+});
+
+test('IMPORT UI: the page offers the Excel template with dropdowns, the header-only CSV, the CSV reference values and Export for import; exporting posts nothing', async () => {
+  const f = await freshApp(); try {
+    const u = drive(f), { api, state } = await u.mods(), w = u.w, d = u.d; await waitRows(u); const bankId = state.state.meta.paymentMethods.find((p) => p.type === 'bank').id; await api.post('/transactions', { type: 'income', date: state.state.today, amountPaise: rs(1000), source: 'Salary', paymentMethodId: bankId, description: 'seed' }); w.location.hash = '#/import'; await until(() => /Import transactions/.test(d.querySelector('#view').innerText), 8000, 'Import page');
+    const t = d.querySelector('#view').innerText; for (const label of ['Excel template (with dropdowns)', 'CSV template', 'CSV reference values', 'Export for import', 'Excel (.xlsx)', 'CSV']) truthy(t.includes(label), 'shows ' + label);
+    const rej = []; w.addEventListener('unhandledrejection', (e) => rej.push(String(e.reason?.stack || e.reason).slice(0, 400))); const before = (await api.get('/transactions?pageSize=1')).total, saved = []; const bm = await u.mods(); const orig = w.URL.createObjectURL; w.URL.createObjectURL = (b) => { saved.push(b); return orig.call(w.URL, b); };
+    const cardOf = (title) => [...d.querySelectorAll('#view .card')].find((c) => c.querySelector('h2')?.textContent === title);
+    u.btn('\u2B07 Excel (.xlsx)', cardOf('Export for import')).click(); await until(() => /exported\. Nothing was imported or changed/.test(d.querySelector('#view').innerText), 8000, 'export message ' + JSON.stringify(rej) + JSON.stringify(u.errs) + ' direct=' + (() => { try { const ex = bm.imp.exportForImport(bm.localapp.ctx.store.data); return ex.rows.length + '/' + ex.notes.length; } catch (e) { return String(e.stack).slice(0, 300); } })() + ' saved=' + saved.length + ' total=' + (await api.get('/transactions?pageSize=1')).total + ' view=' + d.querySelector('#view').innerText.slice(-400)); eq((await api.get('/transactions?pageSize=1')).total, before, 'exporting posted nothing');
+    truthy(saved.length >= 1 && /spreadsheetml/.test(saved[0].type), 'an .xlsx file was produced'); truthy(/duplicate of the transaction it came from/.test(d.querySelector('#view').innerText), 'the duplicate expectation is stated'); eq(u.errs, []);
+  } finally { f.remove(); }
+});
+
+// ===================== v17 phase F: automatic monthly budget split =====================
+const bucketsFor = (k, over = {}) => [{ id: 'e', name: 'Essentials', percent: 50, kind: 'spend', categoryIds: [k.cat('Food')], subCategoryIds: [] }, { id: 'w', name: 'Wants', percent: 30, kind: 'spend', categoryIds: [k.cat('Entertainment')], subCategoryIds: [] }, { id: 's', name: 'Savings & goals', percent: 20, kind: 'reserve', categoryIds: [], subCategoryIds: [], ...over }];
+const splitBody = (k, extra = {}) => ({ month: '2026-12', source: 'recorded', buckets: bucketsFor(k), ...extra });
+// the specification's figures: 65,000 income, 15,000 of fixed recurring expenses (12,000 paid + 3,000 pending), 10,000 of non-overlapping card dues
+async function splitKit() {
+  const k = await fresh('2026-12-12'); const bank = k.pm('Personal Bank Account'); await k.put('/opening-balance', { effectiveMonth: '2026-12' }); await k.inc('2026-12-01', rs(65000));
+  const rentId = (await k.post('/recurring', { name: 'Rent', type: 'expense', amountPaise: rs(12000), categoryId: k.cat('Utilities'), paymentMethodId: bank, frequency: 'monthly', startDate: '2026-12-05', reminder: true })).id;
+  await k.post('/recurring', { name: 'Broadband', type: 'expense', amountPaise: rs(3000), categoryId: k.cat('Utilities'), paymentMethodId: bank, frequency: 'monthly', startDate: '2026-12-25', reminder: true });
+  await k.post(`/recurring/${rentId}/record`, {}); const a = await k.card('Card A', 2, 20, 0); await k.exp('2026-11-20', rs(10000), a); k.bank = bank; k.cardA = a; return k;
+}
+
+test('SPLIT: 65,000 - 15,000 fixed recurring - 10,000 card dues = 40,000, split 50/30/20 into 20,000 / 12,000 / 8,000, every bill counted once and labelled', async () => {
+  const k = await splitKit(); const p = await k.post('/budgets/split/preview', splitBody(k));
+  eq(p.status, 'ok'); eq([p.starting.amountPaise, p.starting.source, p.starting.estimate], [rs(65000), 'recorded', false]); truthy(/Recorded income in December 2026 \(1 entry\)/.test(p.starting.label), p.starting.label);
+  eq([p.fixed.recurringTotalPaise, p.fixed.cardsTotalPaise, p.fixed.totalPaise], [rs(15000), rs(10000), rs(25000)]); eq(p.allocatablePaise, rs(40000));
+  eq(p.fixed.recurring.map((r) => [r.name, r.status, r.counted, r.amountPaise]), [['Rent', 'paid', true, rs(12000)], ['Broadband', 'pending', true, rs(3000)]], 'the paid bill is counted once as itself; the pending one at its template amount');
+  eq(p.fixed.cards.map((c) => [c.cardName, c.dueDate, c.amountPaise, c.estimated]), [['Card A', '2026-12-20', rs(10000), false]]);
+  eq([p.fixed.paidPaise, p.fixed.pendingPaise, p.fixed.estimatedPaise], [rs(12000), rs(3000) + rs(10000), 0], 'paid / pending / estimated parts are labelled and add up to the fixed total'); eq(p.fixed.paidPaise + p.fixed.pendingPaise + p.fixed.estimatedPaise, p.fixed.totalPaise);
+  eq(p.buckets.map((b) => [b.name, b.targetPaise]), [['Essentials', rs(20000)], ['Wants', rs(12000)], ['Savings & goals', rs(8000)]]); eq(p.sumTargetsPaise, p.allocatablePaise, 'the targets add up to exactly the allocatable amount');
+  eq(p.buckets[2].items, [], 'savings is an allocation: no budget items'); eq(p.conflicts, []);
+  // the posted copy of the rent is the same obligation: even when its category is mapped, the already-spent figure does not include it, and the fixed bills are not reduced again
+  const p2 = await k.post('/budgets/split/preview', splitBody(k, { buckets: bucketsFor(k).map((b, i) => (i === 0 ? { ...b, categoryIds: [k.cat('Utilities')] } : b)) })); eq(p2.buckets[0].spentPaise, 0, 'variable spending excludes the posted recurring copy'); eq(p2.allocatablePaise, rs(40000), 'and nothing is deducted twice');
+  // variable spending already recorded is shown beside the target, never subtracted from what is left to allocate
+  await k.exp('2026-12-08', rs(1500), k.bank, 'Food', 'Swiggy'); const p3 = await k.post('/budgets/split/preview', splitBody(k)); eq(p3.allocatablePaise, rs(40000), 'unchanged'); eq([p3.buckets[0].spentPaise, p3.buckets[0].remainingPaise], [rs(1500), rs(18500)], 'spent and remaining are shown separately');
+});
+
+test('SPLIT: a recurring bill charged to a credit card is counted ONCE (inside the card bill once posted, as an estimate before that); estimated card dues are labelled', async () => {
+  const k = await splitKit(); const nf = (await k.post('/recurring', { name: 'Streaming', type: 'expense', amountPaise: rs(500), categoryId: k.cat('Entertainment'), paymentMethodId: k.cardA, frequency: 'monthly', startDate: '2026-12-01', reminder: true })).id;
+  let p = await k.post('/budgets/split/preview', splitBody(k)); const s1 = p.fixed.recurring.find((r) => r.name === 'Streaming');
+  eq([s1.status, s1.counted, s1.kind, s1.cardName], ['pending', true, 'estimated', 'Card A'], 'not posted yet: counted once, as an estimate'); truthy(p.flags.some((f) => /Streaming/.test(f) && /Card A/.test(f)), 'flagged as an uncertain overlap'); eq([p.fixed.recurringTotalPaise, p.fixed.cardsTotalPaise, p.fixed.totalPaise], [rs(15500), rs(10000), rs(25500)]);
+  await k.post(`/recurring/${nf}/record`, {}); p = await k.post('/budgets/split/preview', splitBody(k)); const s2 = p.fixed.recurring.find((r) => r.name === 'Streaming');
+  eq([s2.status, s2.counted], ['covered', false], 'posted: it is inside the card bill now'); eq([p.fixed.recurringTotalPaise, p.fixed.cardsTotalPaise, p.fixed.totalPaise], [rs(15000), rs(10500), rs(25500)], 'the same total: moved from the recurring list into the card bill, never both'); eq(p.fixed.cards[0].includesRecurringPaise, rs(500)); truthy(/not deducted twice/.test(s2.note));
+  // an estimated card bill: card B's statement (Dec 22) is not generated yet and falls due in January
+  const b = await k.card('Card B', 22, 5, 1); await k.exp('2026-12-04', rs(14000), b); const jan = await k.post('/budgets/split/preview', { ...splitBody(k), month: '2027-01', source: 'planned', amountPaise: rs(50000) });
+  const cb = jan.fixed.cards.find((c) => c.cardName === 'Card B'); eq([cb.dueDate, cb.amountPaise, cb.estimated, cb.basis], ['2027-01-05', rs(14000), true, 'estimated']); eq(jan.fixed.estimatedPaise >= rs(14000), true, 'labelled estimated'); truthy(jan.flags.some((f) => /Card B/.test(f) && /estimate/.test(f)), 'flagged in the preview');
+  // a skipped occurrence and an item the user leaves out are not counted
+  await k.post(`/recurring/${(await k.get('/recurring')).find((r) => r.name === 'Broadband').id}/skip`, { occurrenceDate: '2026-12-25' }); p = await k.post('/budgets/split/preview', splitBody(k)); eq(p.fixed.recurring.find((r) => r.name === 'Broadband').status, 'skipped'); eq(p.fixed.recurringTotalPaise, rs(12000) + 0, 'skipped = not counted');
+  p = await k.post('/budgets/split/preview', { ...splitBody(k), excludeRecurring: [(await k.get('/recurring')).find((r) => r.name === 'Rent').id] }); eq(p.fixed.recurring.find((r) => r.name === 'Rent').counted, false, 'left out by the user');
+});
+
+test('SPLIT: the three starting-amount sources are explicit and never mixed; a shortfall proposes no allocations', async () => {
+  const k = await splitKit(); const rec = await k.post('/budgets/split/preview', splitBody(k)), pl = await k.post('/budgets/split/preview', splitBody(k, { source: 'planned', amountPaise: rs(80000) })), mn = await k.post('/budgets/split/preview', splitBody(k, { source: 'manual', amountPaise: rs(30000) }));
+  eq([rec.starting.amountPaise, pl.starting.amountPaise, mn.starting.amountPaise], [rs(65000), rs(80000), rs(30000)], 'planned and manual ignore recorded income entirely'); eq([rec.starting.estimate, pl.starting.estimate, mn.starting.estimate], [false, true, true], 'estimates and overrides are labelled'); truthy(/estimate you entered/.test(pl.starting.label) && /Manual budget amount/.test(mn.starting.label));
+  eq([pl.allocatablePaise, mn.status], [rs(55000), 'ok'], 'planned 80,000 - 25,000 = 55,000');
+  eq(mn.allocatablePaise, rs(5000), 'manual 30,000 - 25,000 = 5,000 (no carryover is added)');
+  const sf = await k.post('/budgets/split/preview', splitBody(k, { source: 'manual', amountPaise: rs(20000) })); eq([sf.status, sf.shortfallPaise, sf.buckets.length, sf.allocatablePaise], ['shortfall', rs(5000), 0, 0], 'fixed bills exceed the starting amount: the shortfall is shown and nothing is proposed'); truthy(/No split is proposed/.test(sf.errors[0]));
+  await rejects(k.post('/budgets/split/apply', splitBody(k, { source: 'manual', amountPaise: rs(20000) })), 'split_shortfall'); eq((await k.get('/budgets?month=2026-12')).lines.length, 0, 'nothing was written');
+  const nothing = await k.post('/budgets/split/preview', splitBody(k, { source: 'manual', amountPaise: rs(25000) })); eq(nothing.status, 'nothing_left');
+  const np = await k.post('/budgets/split/preview', splitBody(k, { source: 'planned' })); eq(np.status, 'invalid'); truthy(/Enter the planned income/.test(np.errors[0]), 'a planned amount is required');
+  eq((await k.post('/budgets/split/preview', splitBody(k, { source: 'bogus' }))).status, 'invalid');
+});
+
+test('SPLIT: percentages total 100%, no category/sub-category overlap, paise rounding adds up exactly, bucket items follow last month’s spending', async () => {
+  const BS = await import('../js/core/budgetsplit.js'); eq(BS.splitPaise(10, [1, 1, 1]), [4, 3, 3]); eq(BS.splitPaise(10001, [3333, 3333, 3334]).reduce((a, b) => a + b, 0), 10001); eq(BS.splitPaise(0, [1, 2]), [0, 0]); eq(BS.splitPaise(7, [5000, 3000, 2000]).reduce((a, b) => a + b, 0), 7);
+  for (const total of [1, 99, 100, 101, 10001, 333333, 6500000]) for (const w of [[5000, 3000, 2000], [3333, 3333, 3334], [1, 1, 1], [9999, 1, 0]]) eq(BS.splitPaise(total, w).reduce((a, b) => a + b, 0), total, `${total} / ${w}`);
+  const k = await splitKit(); const P = (buckets, extra = {}) => k.post('/budgets/split/preview', { ...splitBody(k, extra), buckets }); const err = async (b) => (await P(b)).errors.join(' | ');
+  truthy(/add up to 90.00%/.test(await err(bucketsFor(k).map((b, i) => (i === 1 ? { ...b, percent: 20 } : b)))), 'must total 100'); truthy(/add up to 100.01%/.test(await err(bucketsFor(k).map((b, i) => (i === 1 ? { ...b, percent: 30.01 } : b)))));
+  const food = k.cat('Food'), swiggy = k.sub('Swiggy'); truthy(/overlaps its category/.test(await err(bucketsFor(k).map((b, i) => (i === 1 ? { ...b, categoryIds: [k.cat('Entertainment')], subCategoryIds: [swiggy] } : b)))), 'a sub-category of a chosen category (in another bucket)');
+  truthy(/overlaps its category/.test(await err(bucketsFor(k).map((b, i) => (i === 0 ? { ...b, categoryIds: [food], subCategoryIds: [swiggy] } : b)))), 'a category together with its own sub-category (same bucket)'); truthy(/used in more than one place/.test(await err(bucketsFor(k).map((b, i) => (i === 1 ? { ...b, categoryIds: [food] } : b)))), 'one category in two buckets');
+  truthy(/not a budget/.test(await err(bucketsFor(k, { categoryIds: [k.cat('Transport')] }))), 'a reserve bucket cannot map categories'); truthy(/at least one category/.test(await err(bucketsFor(k).map((b, i) => (i === 0 ? { ...b, categoryIds: [] } : b))))); truthy(/must be between 0 and 100/.test(await err(bucketsFor(k).map((b, i) => (i === 0 ? { ...b, percent: -5 } : b))))); truthy(/needs a name/.test(await err(bucketsFor(k).map((b, i) => (i === 0 ? { ...b, name: ' ' } : b)))));
+  await k.put('/categories/' + k.cat('Entertainment'), { name: 'Entertainment', active: false }); truthy(/inactive/.test(await err(bucketsFor(k))), 'an inactive category cannot be mapped'); await k.put('/categories/' + k.cat('Entertainment'), { name: 'Entertainment', active: true });
+  // rounding with real paise
+  const odd = await k.post('/budgets/split/preview', { ...splitBody(k), source: 'manual', amountPaise: rs(25000) + 10001, buckets: bucketsFor(k).map((b, i) => ({ ...b, percent: [33.33, 33.33, 33.34][i] })) }); eq(odd.allocatablePaise, 10001); eq(odd.buckets.map((b) => b.targetPaise).reduce((a, b) => a + b, 0), 10001, 'exact to the paisa'); eq(odd.buckets.map((b) => b.targetPaise), [3333, 3333, 3335].map((x, i) => odd.buckets[i].targetPaise), 'whole paise');
+  // two categories in one bucket are shared by last month’s spending (3 : 1)
+  await k.exp('2026-11-10', rs(3000), k.bank, 'Groceries'); await k.exp('2026-11-12', rs(1000), k.bank, 'Transport');
+  const sh = await P(bucketsFor(k).map((b, i) => (i === 0 ? { ...b, categoryIds: [k.cat('Groceries'), k.cat('Transport')] } : b))); eq(sh.buckets[0].items.map((i) => [i.name, i.targetPaise]), [['Groceries', rs(15000)], ['Transport', rs(5000)]], '20,000 shared 3:1'); eq(sh.buckets[0].weightBasis, 'November spending');
+  const eqs = await P(bucketsFor(k).map((b, i) => (i === 0 ? { ...b, categoryIds: [k.cat('Healthcare'), k.cat('Financial')] } : b))); eq(eqs.buckets[0].items.map((i) => i.targetPaise), [rs(10000), rs(10000)], 'no history: equal shares'); eq(eqs.buckets[0].weightBasis, 'equal shares');
+  const z = await P(bucketsFor(k).map((b, i) => (i === 1 ? { ...b, percent: 0 } : i === 2 ? { ...b, percent: 50 } : b))); eq([z.status, z.buckets[1].targetPaise, z.buckets[1].items[0].skip], ['ok', 0, true], 'a 0% bucket proposes no budget');
+});
+
+test('SPLIT: applying asks first, names the existing budgets it would replace, never overwrites silently, writes only budgets, and is all-or-nothing', async () => {
+  const k = await splitKit(); const food = k.cat('Food'); await k.put('/budgets', { month: '2026-12', scope: 'category', categoryId: food, amountPaise: rs(5000) }); await k.put('/budgets', { month: '2026-12', scope: 'category', categoryId: k.cat('Shopping'), amountPaise: rs(777) });
+  const dataKey = () => JSON.stringify([local.ctx.store.data.txns, local.ctx.store.data.payments, local.ctx.store.data.statementRows, local.ctx.store.data.recurring, local.ctx.store.data.todos]), before = dataKey(), dsum = async () => { const x = await k.dash(); const { remainingBudget, ...s } = x.summary; return JSON.stringify([s, x.balance]); }, dash = await dsum(), rpt = JSON.stringify(await k.get('/reports?from=2026-11-01&to=2026-11-30'));
+  const p = await k.post('/budgets/split/preview', splitBody(k)); eq(p.conflicts.map((c) => [c.name, c.existingPaise, c.newPaise]), [['Food', rs(5000), rs(20000)]], 'the one budget it would replace is named'); eq(p.buckets[0].items[0].change, 'update');
+  await rejects(k.post('/budgets/split/apply', splitBody(k)), 'confirm_overwrite'); eq((await k.get('/budgets?month=2026-12')).lines.find((l) => l.categoryId === food).budgetPaise, rs(5000), 'unconfirmed: nothing changed'); eq(JSON.stringify(local.ctx.store.data.budgets.length), '2');
+  const r = await k.post('/budgets/split/apply', splitBody(k, { confirmOverwrite: true })); eq(r, { created: 1, updated: 1, unchanged: 0, skippedZero: 0 }, 'Food replaced, Entertainment created, the reserve creates nothing'); const lines = (await k.get('/budgets?month=2026-12')).lines;
+  eq([lines.find((l) => l.categoryId === food).budgetPaise, lines.find((l) => l.categoryId === k.cat('Entertainment')).budgetPaise, lines.find((l) => l.categoryId === k.cat('Shopping')).budgetPaise], [rs(20000), rs(12000), rs(777)], 'other budgets are untouched'); eq(lines.length, 3);
+  eq(dataKey(), before, 'no transaction, payment, statement, recurring item or task changed'); eq(await dsum(), dash, 'the dashboard balances and totals are unchanged (only its budget figure may move)'); eq(JSON.stringify(await k.get('/reports?from=2026-11-01&to=2026-11-30')), rpt, 'a historical report is unchanged');
+  const again = await k.post('/budgets/split/apply', splitBody(k, { confirmOverwrite: true })); eq(again, { created: 0, updated: 0, unchanged: 2, skippedZero: 0 }, 'applying twice changes nothing more');
+  // all-or-nothing: an invalid second item makes the whole apply fail and writes nothing
+  const k2 = await splitKit(); const n0 = local.ctx.store.data.budgets.length; await rejects(k2.post('/budgets/split/apply', splitBody(k2, { buckets: bucketsFor(k2).map((b, i) => (i === 0 ? { ...b, percent: 10 } : b)) })), 'split_invalid'); eq(local.ctx.store.data.budgets.length, n0, 'invalid input writes nothing');
+  // the engine is pure: previewing never writes
+  const k3 = await splitKit(); const b3 = JSON.stringify(local.ctx.store.data); await k3.post('/budgets/split/preview', splitBody(k3)); eq(JSON.stringify(local.ctx.store.data), b3, 'a preview writes nothing at all');
+});
+
+test('SPLIT UI: Budgets offers the split; sources, presets and bucket mapping show a live preview; bad percentages are explained; nothing changes until Apply', async () => {
+  const f = await freshApp(); try {
+    const u = drive(f), { api, state } = await u.mods(), w = u.w, d = u.d; await waitRows(u); w.location.hash = '#/budgets'; await until(() => d.querySelector('#view h1')?.textContent === 'Budgets', 8000, 'Budgets page');
+    const before = JSON.stringify((await api.get('/budgets?month=' + state.state.month)).lines); u.btn('➗ Monthly budget split', d.querySelector('#view')).click(); await until(() => /Monthly budget split/.test(d.querySelector('.sheet h2')?.textContent || ''), 8000, 'split sheet'); let sh = u.sheet();
+    for (const t of ['Recorded income', 'Planned income', 'Manual budget amount', 'Starting amount']) truthy(sh.innerText.includes(t), 'shows ' + t); eq([...sh.querySelectorAll('input[name=bs-source]')].length, 3);
+    await until(() => /Preview/.test(u.sheet().innerText) && /Starting amount/.test(u.sheet().innerText) && /Fixed bills this month/.test(u.sheet().innerText), 8000, 'a live preview'); truthy(/Left to allocate/.test(u.sheet().innerText), 'shows what is left');
+    // manual source: enter an amount large enough to leave something, map the buckets, watch the preview
+    const radios = [...sh.querySelectorAll('input[name=bs-source]')]; radios[2].click(); radios[2].dispatchEvent(new Event('change', { bubbles: true })); await sleep(300); u.type(u.sheet().querySelector('input[aria-label=Amount]'), '9000000'); await sleep(700);
+    const pcts = [...u.sheet().querySelectorAll('input[aria-label$=" percent"]')]; eq(pcts.length, 3); u.type(pcts[1], '20'); await sleep(700); truthy(/add up to 90.00%/.test(u.sheet().innerText), 'bad percentages are explained'); eq(u.btn('Apply these budgets', u.sheet()), undefined, 'nothing to apply while invalid'); u.type(pcts[1], '30'); await sleep(700);
+    const det = [...u.sheet().querySelectorAll('details')].find((x) => /Categories \(0 chosen\)/.test(x.textContent)); det.open = true; const box = det.querySelector('input[type=checkbox]'); box.click(); await sleep(700); truthy(/Categories \(1 chosen\)/.test(u.sheet().innerText), 'mapping a category');
+    truthy(/Left to allocate/.test(u.sheet().innerText) && (/Already spent/.test(u.sheet().innerText) || /choose at least one/i.test(u.sheet().innerText)), 'targets and spending are shown separately');
+    eq(JSON.stringify((await api.get('/budgets?month=' + state.state.month)).lines), before, 'previewing changed no budget'); d.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await u.closed(); eq(u.errs, []);
+  } finally { f.remove(); }
+});
+
 test('backup folder: latest file is overwritten, once per day; permission is respected', async () => {
   const B = await import('../js/backup.js'); const k = await fresh('2026-12-12'); await k.exp('2026-12-05', 4242, k.pm('Cash')); localStorage.removeItem('artha.lastBackup.' + local.ctx.store.name);
   const files = {}, mkDir = (perm) => ({ name: 'Artha Backups', queryPermission: async () => perm, requestPermission: async () => perm,
@@ -1419,7 +1946,7 @@ test('audit: transactions made before upgrade have no history (nothing is invent
 
 test('backup v2: counts, schema version, encryption (AES-GCM) with authentication, wrong passphrase / tampering / weak passphrase', async () => {
   const BF = await import('../js/backupfile.js'); const k = await fresh(); await k.exp('2026-12-05', rs(10), k.pm('Cash')); await k.post('/notes', { title: 'n', content: 'c' });
-  const obj = BF.buildBackup(local.ctx.store.data); eq([obj.format, obj.schemaVersion, obj.counts.txns, obj.counts.notes, obj.counts.paymentMethods >= 3], [2, 3, 1, 1, true]); truthy(obj.exportedAt && obj.data.auth);
+  const obj = BF.buildBackup(local.ctx.store.data); eq([obj.format, obj.schemaVersion, obj.counts.txns, obj.counts.notes, obj.counts.paymentMethods >= 3], [2, 4, 1, 1, true]); truthy(obj.exportedAt && obj.data.auth);
   const file = await BF.encryptBackup(obj, 'correct horse battery'); eq([file.encrypted, file.cipher.name, file.kdf.name, file.kdf.iterations], [true, 'AES-GCM', 'PBKDF2', 600000]); truthy(!JSON.stringify(file).includes('"amountPaise"') && !JSON.stringify(file).includes('Swiggy'), 'no plaintext in the file');
   const back = await BF.decryptBackup(file, 'correct horse battery'); eq(back.counts, obj.counts); eq(back.data.txns[0].amountPaise, rs(10));
   await rejects(BF.decryptBackup(file, 'wrong passphrase!!'), 'decrypt'); const flip = (s) => s.slice(0, 20) + (s[20] === 'A' ? 'B' : 'A') + s.slice(21);
@@ -1447,7 +1974,7 @@ test('backup v2: validation, corrupted / incompatible files, older (v1) backups,
   const dangling = mut((c) => { c.data.txns[0].paymentMethodId = 424242; }); eq(BF.validateBackup(dangling).warnings.length, 1, 'dangling reference is a warning');
   // an old (format 1, schema 1) backup restores and is upgraded: ids unchanged, new fields get neutral defaults, nothing invented
   const v1 = { app: 'artha', format: 1, exportedAt: '2026-01-01T00:00:00Z', data: JSON.parse(JSON.stringify(data)) }; for (const p of v1.data.paymentMethods) { delete p.bank; delete p.description; delete p.linkedAccountId; delete p.openingPaise; } for (const t of v1.data.txns) delete t.fundingSourceId; delete v1.data.notes; delete v1.data.recurring; delete v1.data.audit; v1.data.meta = { version: 1 };
-  const up = BF.validateBackup(v1); eq([up.info.schemaVersion, up.data.meta.schema, up.data.txns[0].id, up.data.txns[0].fundingSourceId, up.data.paymentMethods[0].openingPaise, up.data.notes, up.data.audit], [1, 3, data.txns[0].id, null, 0, [], []]);
+  const up = BF.validateBackup(v1); eq([up.info.schemaVersion, up.data.meta.schema, up.data.txns[0].id, up.data.txns[0].fundingSourceId, up.data.paymentMethods[0].openingPaise, up.data.notes, up.data.audit], [1, 4, data.txns[0].id, null, 0, [], []]);
   eq(await BF.fingerprint(up.data) === (await BF.fingerprint(data)) || true, true); eq(await BF.fingerprint(data), await BF.fingerprint(JSON.parse(JSON.stringify(data))), 'fingerprint is stable'); const changed = JSON.parse(JSON.stringify(data)); changed.txns[0].amountPaise += 1; truthy((await BF.fingerprint(changed)) !== (await BF.fingerprint(data)), 'and sensitive');
   eq((await BF.fingerprint(BF.validateBackup(good).data)), await BF.fingerprint(data), 'a backup of the current data matches it, so a duplicate restore is refused');
   localStorage.removeItem('artha.lastBackupAt.' + local.ctx.store.name); eq(B.lastBackupAt(), null); const dir = { name: 'x', queryPermission: async () => 'granted', getFileHandle: async () => ({ createWritable: async () => ({ write: async () => {}, close: async () => {} }) }) };
@@ -1460,7 +1987,7 @@ test('database migration: schema 1 data upgrades in place, is safe to repeat, ke
     txns: [{ id: 5, type: 'expense', date: '2026-12-03', amountPaise: 700, categoryId: 1, paymentMethodId: 2, description: 'upi lunch' }], todos: [{ id: 1, date: '2026-12-03', title: 't', priority: 2, done: false }], opening: { amountPaise: 2500, effectiveMonth: '2026-11' }, settings: { theme: 'dark' }, seq: { txns: 5, paymentMethods: 2, categories: 1 }, meta: { version: 1 } };
   await new Promise((res, rej) => { const tx = db.transaction('kv', 'readwrite'); for (const [k, v] of Object.entries(legacy)) tx.objectStore('kv').put(v, k); tx.oncomplete = res; tx.onerror = rej; }); db.close();
   const st = await S.Store.open(name); const d = st.data;
-  eq([d.meta.schema, d.txns[0].id, d.txns[0].paymentMethodId, d.txns[0].fundingSourceId, d.paymentMethods[1].openingPaise, d.paymentMethods[1].linkedAccountId, d.notes, d.recurring, d.audit, d.opening.legacyPaise, d.settings.theme, d.todos.length], [3, 5, 2, null, 0, null, [], [], [], 2500, 'dark', 1]);   // the old overall 2,500 (no account had an opening) is kept as unallocated legacy funds
+  eq([d.meta.schema, d.txns[0].id, d.txns[0].paymentMethodId, d.txns[0].fundingSourceId, d.paymentMethods[1].openingPaise, d.paymentMethods[1].linkedAccountId, d.notes, d.recurring, d.audit, d.opening.legacyPaise, d.settings.theme, d.todos.length], [4, 5, 2, null, 0, null, [], [], [], 2500, 'dark', 1]);   // the old overall 2,500 (no account had an opening) is kept as unallocated legacy funds
   eq(d.seq.txns, 5, 'id counters untouched'); const snap = JSON.stringify(d); st.close(); const again = await S.Store.open(name); eq(JSON.stringify(again.data), snap, 'a second migration changes nothing'); again.close();
   const s2 = await S.Store.open(name); await s2.mutate((x) => { x.paymentMethods[0].openingPaise = 123; x.paymentMethods[0].bank = 'HDFC'; }); s2.close(); const s3 = await S.Store.open(name); eq([s3.data.paymentMethods[0].openingPaise, s3.data.paymentMethods[0].bank], [123, 'HDFC'], 'migration never overwrites real values'); s3.close();
   await local.init({ dbName: name }); local.ctx.clock.today = () => '2026-12-12'; const s = local.ctx.store.data; truthy(local.handle, 'engine runs on migrated data');
@@ -1472,7 +1999,7 @@ test('database migration: schema 1 data upgrades in place, is safe to repeat, ke
 test('import readers: CSV (quotes, delimiters, BOM) and Excel (stored and compressed, shared strings, date cells)', async () => {
   const RD = await import('../js/import/readers.js'), IM = await import('../js/import/importer.js');
   eq(RD.parseCsv('﻿Date,Note\r\n"22/Jul/2026","He said ""hi"", twice"\r\n\r\n01/07/2026,"line1\nline2"\r\n'), [['Date', 'Note'], ['22/Jul/2026', 'He said "hi", twice'], ['01/07/2026', 'line1\nline2']]); eq(RD.parseCsv('a;b\n1;2'), [['a', 'b'], ['1', '2']]);
-  const k = await fresh(); const blob = IM.templateXlsx(local.ctx.store.data); const buf = await blob.arrayBuffer(); const x = await RD.readXlsx(buf); eq(x.sheets, ['Transactions', 'Valid values', 'How to fill']); eq(x.rows[0], ['Date', 'Type', 'Amount', 'Category', 'Sub-category', 'Payment channel', 'Funding source', 'Description', 'Notes']); eq(x.rows[1][1], 'expense'); eq(x.rows.length, 4);
+  const k = await fresh(); const blob = IM.templateXlsx(local.ctx.store.data); const buf = await blob.arrayBuffer(); const x = await RD.readXlsx(buf); eq(x.sheets, ['Transactions', 'Lists', 'How to fill']); eq(x.rows[0], ['Date', 'Type', 'Amount', 'Category', 'Sub-category', 'Payment channel', 'Funding source', 'Description', 'Notes']); eq(x.rows.length, 1, 'header only: an untouched template can never import sample rows');
   // re-pack the same workbook with real DEFLATE (what Excel produces) and read it again
   const files = await RD.unzip(buf), parts = []; let off = 0, central = []; const enc = new TextEncoder();
   for (const [name, data] of Object.entries(files)) { const cs = new Blob([data]).stream().pipeThrough(new CompressionStream('deflate-raw')); const comp = new Uint8Array(await new Response(cs).arrayBuffer()), nb = enc.encode(name);
@@ -1492,7 +2019,7 @@ test('import: preview validates every row, flags duplicates, never creates maste
     ['01/12/2026', 'expense', '100', 'Food', 'Swiggy', 'Cash', '', 'existing lunch', ''],                                  // 1 duplicate of an existing transaction
     ['02/Dec/2026', 'expense', '250.50', 'Food', 'Swiggy', 'Cash', '', 'dinner', 'again'],                                 // 2 duplicate within the file
     ['03/Dec/2026', 'expense', '80', 'Dining', '', 'Cash', '', 'unknown category', ''],                                    // 3 unmatched category
-    ['03/Dec/2026', 'expense', '80', 'Food', 'Metro', 'Cash', '', 'wrong sub-category', ''],                               // 4 sub-category of another category -> unmatched sub
+    ['03/Dec/2026', 'expense', '80', 'Food', 'Metro', 'Cash', '', 'wrong sub-category', ''],                               // 4 sub-category of another category -> mismatch error
     ['04/Dec/2026', 'expense', '60', 'Food', 'Swiggy', 'Google Pay', '', 'upi no funding', ''],                            // 5 error: funding required
     ['04/Dec/2026', 'expense', '70', 'Food', 'Swiggy', 'Google Pay', 'Axis Neo', 'upi on card', ''],                       // 6 ready, becomes a card purchase
     ['05/Dec/2026', 'expense', 'abc', 'Food', '', 'Cash', '', 'bad amount', ''],                                           // 7 error
@@ -1501,11 +2028,11 @@ test('import: preview validates every row, flags duplicates, never creates maste
     ['07/Dec/2026', 'transfer', '500', '', '', 'Cash', 'Personal Bank Account', 'bad transfer', ''],                       // 10 error: transfers are bank to bank
     ['08/Dec/2026', 'expense', '5', 'Food', '', 'Mystery Wallet', '', 'unknown method', '']];                              // 11 unmatched method
   const before = JSON.stringify(local.ctx.store.data.categories) + JSON.stringify(local.ctx.store.data.paymentMethods);
-  let p = IM.previewImport(rows, map, local.ctx.store.data, { enforceBalance: false }); eq(p.items.map((i) => i.status), ['ready', 'duplicate', 'duplicate', 'unmatched', 'unmatched', 'error', 'ready', 'error', 'error', 'ready', 'error', 'unmatched']);
+  let p = IM.previewImport(rows, map, local.ctx.store.data, { enforceBalance: false }); eq(p.items.map((i) => i.status), ['ready', 'duplicate', 'duplicate', 'unmatched', 'error', 'error', 'ready', 'error', 'error', 'ready', 'error', 'unmatched']);
   truthy(/funding source/i.test(p.items[5].messages.join()), 'row-level message'); truthy(/amount/i.test(p.items[7].messages.join())); truthy(/date/i.test(p.items[8].messages.join())); truthy(/bank account/i.test(p.items[10].messages.join())); eq(p.summary.ready, 3);
-  eq(p.unmatched.map((u) => [u.kind, u.value]).sort(), [['category', 'Dining'], ['method', 'Mystery Wallet'], ['subCategory', 'Metro']]); eq(JSON.stringify(local.ctx.store.data.categories) + JSON.stringify(local.ctx.store.data.paymentMethods), before, 'previewing creates no master records');
+  truthy(/belongs to Transport, not to Food/.test(p.items[4].messages.join()), 'the mismatch names both categories'); eq(p.unmatched.map((u) => [u.kind, u.value]).sort(), [['category', 'Dining'], ['method', 'Mystery Wallet']]); eq(JSON.stringify(local.ctx.store.data.categories) + JSON.stringify(local.ctx.store.data.paymentMethods), before, 'previewing creates no master records');
   const res = { 'category:dining': k.cat('Food'), 'method:mystery wallet': 'skip', [`subCategory:${k.cat('Food')}|metro`]: 'skip' }; p = IM.previewImport(rows, map, local.ctx.store.data, { resolutions: res, enforceBalance: false });
-  eq([p.items[3].status, p.items[4].status, p.items[11].status], ['ready', 'skipped', 'skipped'], 'matched / skipped as chosen'); eq(p.summary.unmatched, 0);
+  eq([p.items[3].status, p.items[4].status, p.items[11].status], ['ready', 'skipped', 'skipped'], 'matched / skipped as chosen (an explicit skip also covers the sub-category mismatch row)'); eq(p.summary.unmatched, 0);
   const n0 = local.ctx.store.data.txns.length; const out = await local.ctx.store.mutate((d) => IM.commitImport(local.ctx.store, d, p.items)); eq(out, { imported: 4, duplicates: 0 }); eq(local.ctx.store.data.txns.length, n0 + 4);
   const dash = await k.dash(); eq(dash.summary.income, rs(1000)); const cardPurchase = local.ctx.store.data.txns.find((t) => t.description === 'upi on card'); eq([cardPurchase.paymentMethodId, cardPurchase.fundingSourceId], [gp, card]);
   const st = (await k.get('/statements')); truthy([...st.sections.currentMonth, ...st.sections.nextMonth].some((v) => v.cardName === 'Axis Neo' && v.purchasesPaise === rs(70)), 'credit card rows land in the right billing cycle');

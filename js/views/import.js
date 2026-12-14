@@ -4,7 +4,8 @@ import { toast, fail, chip, empty, field, options } from '../ui.js';
 import { state, loadMeta } from '../state.js';
 import { ctx } from '../local/app.js';
 import { parseCsv, readXlsx } from '../import/readers.js';
-import { FIELDS, autoMap, previewImport, commitImport, templateCsv, templateXlsx, MAX_ROWS } from '../import/importer.js';
+import { FIELDS, autoMap, previewImport, commitImport, templateCsv, templateXlsx, referenceCsv, MAX_ROWS } from '../import/importer.js';
+import { exportForImport, exportXlsx, exportCsv, notesCsv } from '../import/schema.js';
 import { saveBlob } from '../api.js';
 
 const STATUS = { ready: ['Ready', 'ok'], duplicate: ['Duplicate', 'due'], error: ['Error', 'overdue'], unmatched: ['Needs matching', 'due'], skipped: ['Skipped', ''] };
@@ -17,10 +18,31 @@ export async function render(root) {
     body.replaceChildren(
       h('div', { class: 'card stack' }, h('h2', null, '1. Choose a file'),
         h('div', { class: 'small muted' }, `Excel (.xlsx) or CSV, up to ${MAX_ROWS} rows. Names of categories, payment methods and funding sources must already exist in Master Settings: Artha never creates them silently.`),
-        h('div', { class: 'row wrap' }, h('button', { class: 'btn', onclick: () => saveBlob(new Blob([templateCsv(ctx.store.data)], { type: 'text/csv' }), 'artha-import-template.csv') }, '⬇ CSV template'),
-          h('button', { class: 'btn', onclick: async () => saveBlob(await templateXlsx(ctx.store.data), 'artha-import-template.xlsx') }, '⬇ Excel template')),
+        h('div', { class: 'row wrap' }, h('button', { class: 'btn', onclick: async () => saveBlob(await templateXlsx(ctx.store.data), 'artha-import-template.xlsx') }, '⬇ Excel template (with dropdowns)'),
+          h('button', { class: 'btn', onclick: () => saveBlob(new Blob([templateCsv()], { type: 'text/csv' }), 'artha-import-template.csv') }, '⬇ CSV template'),
+          h('button', { class: 'btn', onclick: () => saveBlob(new Blob([referenceCsv(ctx.store.data)], { type: 'text/csv' }), 'artha-import-reference-values.csv') }, '⬇ CSV reference values')),
+        h('div', { class: 'small muted' }, 'The Excel template has dropdowns filled from your Master Settings (the Sub-category list follows the Category). A CSV cannot hold dropdowns, so its accepted values are in the separate reference file.'),
         h('button', { class: 'btn primary', onclick: pick }, '📂 Choose file…')),
+      exportCard(),
       h('div', { class: 'card stack sm' }, h('b', null, 'What can be imported'), h('div', { class: 'small muted' }, 'Income, expense and transfer rows. Credit card expenses are placed in the correct billing cycle automatically. Rows that look like transactions you already have are flagged as duplicates and skipped, so importing the same file twice is safe. Refunds are linked to an expense, so record them in the app.')));
+  }
+  // Export your own transactions in exactly the import format (same sheet, headings and column order), to edit and import again. Nothing is imported or changed.
+  function exportCard() {
+    const from = h('input', { type: 'date', 'aria-label': 'From date' }), to = h('input', { type: 'date', 'aria-label': 'To date' }), out = h('div', { class: 'stack sm' });
+    const run = async (kind) => {
+      const ex = exportForImport(ctx.store.data, { from: from.value, to: to.value });
+      if (!ex.rows.length) return toast('There are no income, expense or transfer transactions in that range.', 'err');
+      if (kind === 'xlsx') saveBlob(await exportXlsx(ctx.store.data, ex), 'artha-transactions-for-import.xlsx');
+      else { saveBlob(new Blob([exportCsv(ex)], { type: 'text/csv' }), 'artha-transactions-for-import.csv'); if (ex.notes.length) setTimeout(() => saveBlob(new Blob([notesCsv(ex)], { type: 'text/csv' }), 'artha-transactions-for-import-notes.csv'), 400); }
+      const flagged = new Set(ex.notes.map((n) => n.ref)).size;
+      out.replaceChildren(h('div', { class: 'alert' }, `${ex.rows.length} transaction${ex.rows.length === 1 ? '' : 's'} exported. Nothing was imported or changed.`),
+        ex.notes.length ? h('div', { class: 'alert warn' }, h('b', null, `${flagged} item${flagged === 1 ? '' : 's'} cannot round-trip completely`), h('ul', { style: { margin: '6px 0 0', paddingLeft: '18px' } }, ...ex.notes.slice(0, 8).map((n) => h('li', { class: 'small' }, `${n.ref}: ${n.issue}`)), ex.notes.length > 8 ? h('li', { class: 'small' }, `…and ${ex.notes.length - 8} more (listed in the ${kind === 'xlsx' ? '“Round-trip notes” sheet' : 'notes file'}).`) : null)) : null,
+        h('div', { class: 'small muted' }, 'Importing this file straight back will flag every row as a duplicate of the transaction it came from. That is expected: edit or add rows, then import.'));
+    };
+    return h('div', { class: 'card stack' }, h('h2', null, 'Export for import'),
+      h('div', { class: 'small muted' }, 'Download your transactions in the same format as the template, ready to edit and import again. This is separate from reports and backups.'),
+      h('div', { class: 'form-grid' }, field('From (optional)', from), field('To (optional)', to)),
+      h('div', { class: 'row wrap' }, h('button', { class: 'btn', onclick: () => run('xlsx') }, '⬇ Excel (.xlsx)'), h('button', { class: 'btn', onclick: () => run('csv') }, '⬇ CSV')), out);
   }
   function pick() {
     const input = h('input', { type: 'file', accept: '.xlsx,.csv,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', style: { display: 'none' } });

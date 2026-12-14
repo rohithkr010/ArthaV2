@@ -2,11 +2,12 @@
 // snapshotted first, the change is validated and applied, then all changed collections are written in ONE IndexedDB transaction.
 // If anything throws (validation or storage), the in-memory state is rolled back and nothing is written.
 import { Vault, wrapDek, unwrapDek, generateDek, kdf, VaultError, isEnvelope } from './vault.js';
+import { seriesStatus } from '../core/recurring.js';
 const STORE = 'kv';
 
 export const emptyData = () => ({
   categories: [], subCategories: [], paymentMethods: [], cards: [], txns: [], statementRows: [], payments: [], budgets: [], todos: [],
-  notes: [], recurring: [], audit: [],
+  notes: [], recurring: [], audit: [], plans: [],
   opening: null, settings: {}, seq: {}, auth: null, meta: { version: 1, schema: SCHEMA, createdAt: new Date().toISOString() },
 });
 
@@ -14,17 +15,17 @@ export const emptyData = () => ({
 // Versioned, repeatable data migrations. Nothing is ever deleted or invented: new fields get neutral defaults, existing ids and
 // relationships stay as they were. Historical channel (UPI) payments keep fundingSourceId = null and are flagged for reconciliation.
 // ---------------------------------------------------------------------------------------------------------------------
-export const SCHEMA = 3;
+export const SCHEMA = 4;
 export function migrate(d) {
   const from = d.meta?.schema ?? 1;
   d.meta = { ...(d.meta || {}), version: 1, schema: SCHEMA };
-  for (const k of ['categories', 'subCategories', 'paymentMethods', 'cards', 'txns', 'statementRows', 'payments', 'budgets', 'todos', 'notes', 'recurring', 'audit']) if (!Array.isArray(d[k])) d[k] = [];
+  for (const k of ['categories', 'subCategories', 'paymentMethods', 'cards', 'txns', 'statementRows', 'payments', 'budgets', 'todos', 'notes', 'recurring', 'audit', 'plans']) if (!Array.isArray(d[k])) d[k] = [];
   d.settings ||= {}; d.seq ||= {};
   for (const p of d.paymentMethods) {                                  // v2: account details, debit-card link and per-account opening balance
     p.bank ??= ''; p.description ??= ''; p.linkedAccountId ??= null; p.openingPaise ??= 0;
   }
   for (const t of d.txns) t.fundingSourceId ??= null;                   // v2: which account / card actually paid (null = same as the method, or unresolved UPI)
-  for (const n of ['notes', 'recurring', 'audit']) d.seq[n] ??= d[n].reduce((m, x) => Math.max(m, x.id || 0), 0);
+  for (const n of ['notes', 'recurring', 'audit', 'plans']) d.seq[n] ??= d[n].reduce((m, x) => Math.max(m, x.id || 0), 0);
   // v3: ONE source of truth for opening balances. Before, a single "overall opening balance" (opening.amountPaise) existed next to the per-account ones and
   // "Unassigned opening" was computed as overall minus accounts, which turned independently entered account balances into a negative Unassigned amount.
   // Now the opening total is always (sum of account openings) + opening.legacyPaise (genuine funds never allocated to an account). The old figure is recorded, not lost.
@@ -36,6 +37,12 @@ export function migrate(d) {
     if (remainder >= 0) d.opening = { ...rest, legacyPaise: remainder, migration: { at, status: 'confirmed', resolution: remainder ? 'remainder_kept_unallocated' : 'fully_allocated', oldGlobalPaise: old, accountsPaise: accounts } };   // the part not yet in any account stays, as unallocated funds: the total is unchanged
     else d.opening = { ...rest, legacyPaise: 0, migration: { at, status: 'review', resolution: 'accounts_exceed_old_overall', oldGlobalPaise: old, accountsPaise: accounts } };                                              // the accounts are independent: total = their sum; the user is asked to confirm
   } else if (d.opening && 'amountPaise' in d.opening) { const { amountPaise: _x, ...rest } = d.opening; d.opening = rest; }
+  // v4: installment tracking. New fields only; nothing is rewritten. A finite series that is already fully paid is marked as announced so an upgrade never raises old completion alerts.
+  for (const r of d.recurring) {
+    r.isEmi ??= false; r.endedAuto ??= false;
+    if (r.completionNotified === undefined) r.completionNotified = !!r.endDate && seriesStatus(r, d.txns).completed;
+  }
+  d.plans ||= [];
   if (from < SCHEMA) d.meta.migratedAt = new Date().toISOString(), d.meta.migratedFrom = from;
   return d;
 }
@@ -54,7 +61,7 @@ function idbOpen(name) {
 // Collections that hold user data and are encrypted at rest once encryption is enabled. Everything else stays readable so the app can show the
 // sign-in screen and count wrong PIN attempts BEFORE anything is unlocked: auth (PIN hash, lockout counters, credential ids), settings (theme, lock
 // timeout, dashboard layout), meta (schema version) and vault (the wrapped keys).
-export const ENC_KEYS = ['categories', 'subCategories', 'paymentMethods', 'cards', 'txns', 'statementRows', 'payments', 'budgets', 'todos', 'notes', 'recurring', 'audit', 'opening', 'seq'];
+export const ENC_KEYS = ['categories', 'subCategories', 'paymentMethods', 'cards', 'txns', 'statementRows', 'payments', 'budgets', 'todos', 'notes', 'recurring', 'audit', 'plans', 'opening', 'seq'];
 const isEnc = (k) => ENC_KEYS.includes(k);
 
 export class Store {

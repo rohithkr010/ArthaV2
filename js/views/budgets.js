@@ -30,7 +30,8 @@ export async function render(root) {
       h('div', { class: 'alert' }, 'Spending is measured by transaction date for every payment method (cash, UPI, cards). Refunds reduce spending. Credit card bill payments are never counted as spending, and a sub-category’s spending is part of — not added to — its category total.'));
   }
   const prev = h('button', { class: 'btn', onclick: async (e) => { const from = addMonths(state.month, -1); try { const r = await post('/budgets/copy', { fromMonth: from, toMonth: state.month }); toast(r.copied ? `Copied ${r.copied} budget(s) from ${monthName(from)}` : 'Nothing new to copy', r.copied ? 'ok' : ''); load(); } catch (er) { fail(er); } } }, '⎘ Copy from previous month');
-  root.append(h('div', { class: 'row between wrap' }, h('h1', null, 'Budgets'), monthPicker(load)), h('div', { class: 'row wrap' }, h('button', { class: 'btn primary', onclick: () => budgetForm({}, load) }, '+ New budget'), prev), body);
+  root.append(h('div', { class: 'row between wrap' }, h('h1', null, 'Budgets'), monthPicker(load)), h('div', { class: 'row wrap' }, h('button', { class: 'btn primary', onclick: () => budgetForm({}, load) }, '+ New budget'), prev,
+    h('button', { class: 'btn', onclick: () => import('./budgetsplit.js').then((m) => m.openBudgetSplit(state.month, load)).catch(fail) }, '➗ Monthly budget split')), body);
   await load();
 }
 

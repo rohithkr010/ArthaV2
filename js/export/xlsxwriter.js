@@ -56,7 +56,7 @@ class Styles {
 }
 
 export class Sheet {
-  constructor(wb, name) { this.wb = wb; this.name = name; this.cells = new Map(); this.widths = {}; this.freeze = 0; this.filter = null; this.cf = []; }
+  constructor(wb, name) { this.wb = wb; this.name = name; this.cells = new Map(); this.widths = {}; this.freeze = 0; this.filter = null; this.cf = []; this.validations = []; }
   cell(r, c) { const k = r * 16384 + c; let x = this.cells.get(k); if (!x) { x = { r, c, st: {} }; this.cells.set(k, x); } return x; }
   /** Sets a value. Strings are always written as TEXT cells; text that looks like a formula is additionally quote-prefixed. */
   set(r, c, v, st) {
@@ -83,7 +83,9 @@ export class Sheet {
     const view = this.freeze ? `<sheetViews><sheetView workbookViewId="0"><pane ySplit="${this.freeze}" topLeftCell="A${this.freeze + 1}" activePane="bottomLeft" state="frozen"/><selection pane="bottomLeft" activeCell="A${this.freeze + 1}" sqref="A${this.freeze + 1}"/></sheetView></sheetViews>` : '<sheetViews><sheetView workbookViewId="0"/></sheetViews>';
     let prio = 1;
     const cf = this.cf.map((x) => `<conditionalFormatting sqref="${x.sqref}"><cfRule type="${x.type}" dxfId="${x.dxf}" priority="${prio++}"${x.operator ? ` operator="${x.operator}"` : ''}${x.text ? ` text="${esc(x.text)}"` : ''}><formula>${esc(x.formula)}</formula></cfRule></conditionalFormatting>`).join('');
-    return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">${view}<sheetFormatPr defaultRowHeight="15"/>${cols}<sheetData>${data}</sheetData>${this.filter ? `<autoFilter ref="${this.filter}"/>` : ''}${cf}</worksheet>`;
+    // data validation (dropdowns): { sqref, formula, style?: 'stop'|'warning', title, error, prompt }. Element order matters: it comes after conditional formatting.
+    const dv = this.validations.length ? `<dataValidations count="${this.validations.length}">${this.validations.map((v) => `<dataValidation type="list"${v.style && v.style !== 'stop' ? ` errorStyle="${v.style}"` : ''} allowBlank="1" showInputMessage="${v.prompt ? 1 : 0}" showErrorMessage="1"${v.title ? ` errorTitle="${esc(String(v.title).slice(0, 32))}"` : ''}${v.error ? ` error="${esc(String(v.error).slice(0, 255))}"` : ''}${v.prompt ? ` promptTitle="${esc(String(v.title || '').slice(0, 32))}" prompt="${esc(String(v.prompt).slice(0, 255))}"` : ''} sqref="${v.sqref}"><formula1>${esc(v.formula)}</formula1></dataValidation>`).join('')}</dataValidations>` : '';
+    return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">${view}<sheetFormatPr defaultRowHeight="15"/>${cols}<sheetData>${data}</sheetData>${this.filter ? `<autoFilter ref="${this.filter}"/>` : ''}${cf}${dv}</worksheet>`;
   }
 }
 

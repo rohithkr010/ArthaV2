@@ -20,7 +20,9 @@ export const isDate = (s) => {
   const { y, m, d } = parse(s); return m >= 1 && m <= 12 && d >= 1 && d <= dim(y, m);
 };
 export const dow = (s) => { const { y, m, d } = parse(s); const dt = new Date(0); dt.setUTCFullYear(y, m - 1, d); return dt.getUTCDay(); }; // 0 = Sunday
-export const mondayOf = (s) => addDays(s, -((dow(s) + 6) % 7));
+/** Weeks run Sunday through Saturday everywhere in the app (reports, weekly filters, charts, labels, exports). This is the only place that rule lives. */
+export const weekStartOf = (s) => addDays(s, -dow(s));
+export const weekEndOf = (s) => addDays(weekStartOf(s), 6);
 export const todayIst = (nowMs = Date.now()) => fromDayNum(Math.floor((nowMs + 330 * 60000) / 86400000));
 export const diffDays = (a, b) => dayNum(a) - dayNum(b);
 

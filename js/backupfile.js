@@ -9,7 +9,7 @@ const b64 = (buf) => { let s = ''; const b = new Uint8Array(buf); for (let i = 0
 const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 
 export const COLLECTIONS = [['txns', 'Transactions'], ['categories', 'Categories'], ['subCategories', 'Sub-categories'], ['paymentMethods', 'Payment methods'], ['cards', 'Credit cards'], ['statementRows', 'Credit card statements'],
-  ['payments', 'Credit card payments'], ['budgets', 'Budgets'], ['todos', 'To-do tasks'], ['notes', 'Notes'], ['recurring', 'Recurring templates'], ['audit', 'Audit history entries']];
+  ['payments', 'Credit card payments'], ['budgets', 'Budgets'], ['todos', 'To-do tasks'], ['notes', 'Notes'], ['recurring', 'Recurring templates'], ['audit', 'Audit history entries'], ['plans', 'What-if plans']];
 export const counts = (data) => Object.fromEntries(COLLECTIONS.map(([k]) => [k, Array.isArray(data?.[k]) ? data[k].length : 0]));
 
 export function buildBackup(data, { appVersion = 'artha' } = {}) {
@@ -85,7 +85,7 @@ export function validateBackup(obj) {
 
 /** Stable SHA-256 of the user data, used to refuse restoring a backup that is identical to what is already on the device. */
 export async function fingerprint(data) {
-  const keys = ['categories', 'subCategories', 'paymentMethods', 'cards', 'txns', 'statementRows', 'payments', 'budgets', 'todos', 'notes', 'recurring', 'audit', 'opening', 'settings'];
+  const keys = ['categories', 'subCategories', 'paymentMethods', 'cards', 'txns', 'statementRows', 'payments', 'budgets', 'todos', 'notes', 'recurring', 'audit', 'plans', 'opening', 'settings'];
   const canon = (v) => (Array.isArray(v) ? v.map(canon) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, canon(v[k])])) : v);
   const m = migrate(JSON.parse(JSON.stringify(data))), body = JSON.stringify(canon(Object.fromEntries(keys.map((k) => [k, m[k] ?? null]))));
   return [...new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(body)))].map((x) => x.toString(16).padStart(2, '0')).join('');
